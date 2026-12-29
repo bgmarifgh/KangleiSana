@@ -26,11 +26,14 @@ android {
   // and updating Android apps in AI Studio.
   signingConfigs {
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
+      // Expected alias: "kanglesana" (actual value read strictly from KEY_ALIAS env var).
+      // Store password (KEYSTORE_PASSWORD) and private key password (KEY_PASSWORD) are independent.
+      val keystorePath = System.getenv("KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+        ?: "${rootDir}/kanglesana-release.jks"
       storeFile = file(keystorePath)
-      storePassword = System.getenv("KEYSTORE_PASSWORD") ?: System.getenv("STORE_PASSWORD")
+      storePassword = System.getenv("KEYSTORE_PASSWORD")?.takeIf { it.isNotEmpty() }
       keyAlias = System.getenv("KEY_ALIAS")?.takeIf { it.isNotBlank() }
-      keyPassword = System.getenv("KEY_PASSWORD")
+      keyPassword = System.getenv("KEY_PASSWORD")?.takeIf { it.isNotEmpty() }
     }
     create("debugConfig") {
       storeFile = file("${rootDir}/debug.keystore")

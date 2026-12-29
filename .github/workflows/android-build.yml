@@ -29,8 +29,137 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0'
 
+      - name: 1. Check Release Signing Secrets
+        id: signing_check
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set +x
+          MISSING=""
+          PRESENT=0
+          for VAR_NAME in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -n "${!VAR_NAME}" ]; then
+              PRESENT=$((PRESENT + 1))
+            else
+              MISSING="${MISSING:+$MISSING, }$VAR_NAME"
+            fi
+          done
+
+          if [ "$PRESENT" -eq 4 ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+            if [ "$KEY_ALIAS" != "kanglesana" ]; then
+              echo "::warning::KEY_ALIAS does not match the expected alias 'kanglesana'. Will verify the configured alias exists in the keystore."
+            fi
+            echo "All four release signing secrets are present."
+          elif [ "$PRESENT" -eq 0 ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No release signing secrets configured. Debug APK will be built; signed release APK will be skipped."
+          else
+            echo "::error::Incomplete release signing configuration. Missing secret(s): $MISSING"
+            exit 1
+          fi
+
+      - name: 2. Decode Release Keystore Safely
+        if: steps.signing_check.outputs.configured == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          set +x
+          KEYSTORE_FILE="${{ github.workspace }}/kanglesana-release.jks"
+          rm -f "$KEYSTORE_FILE"
+          if ! printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_FILE"; then
+            rm -f "$KEYSTORE_FILE"
+            echo "::error::Failed to decode KEYSTORE_BASE64. Confirm it contains valid Base64 with no stray characters."
+            exit 1
+          fi
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            rm -f "$KEYSTORE_FILE"
+            echo "::error::Decoded release keystore is empty."
+            exit 1
+          fi
+          chmod 600 "$KEYSTORE_FILE"
+          echo "Decoded release keystore safely ($(wc -c < "$KEYSTORE_FILE") bytes)."
+
+      - name: 3. Validate Decoded Keystore with keytool
+        if: steps.signing_check.outputs.configured == 'true'
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set +x
+          KEYSTORE_FILE="${{ github.workspace }}/kanglesana-release.jks"
+          ERR_LOG="$(mktemp)"
+          if ! keytool -list -keystore "$KEYSTORE_FILE" -storepass:env KEYSTORE_PASSWORD >/dev/null 2>"$ERR_LOG"; then
+            if grep -qiE "password was incorrect|tampered|UnrecoverableKeyException" "$ERR_LOG"; then
+              echo "::error::Keystore validation failed: KEYSTORE_PASSWORD is incorrect or the keystore is corrupted."
+            else
+              echo "::error::Keystore validation failed: decoded file is not a valid Android keystore."
+            fi
+            rm -f "$ERR_LOG"
+            exit 1
+          fi
+          rm -f "$ERR_LOG"
+          echo "Keystore opened and validated successfully with KEYSTORE_PASSWORD."
+
+      - name: 4. Verify Expected Alias Exists
+        if: steps.signing_check.outputs.configured == 'true'
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set +x
+          KEYSTORE_FILE="${{ github.workspace }}/kanglesana-release.jks"
+          LIST_OUT="$(mktemp)"
+          ERR_LOG="$(mktemp)"
+          if ! keytool -list -v -keystore "$KEYSTORE_FILE" -alias "$KEY_ALIAS" -storepass:env KEYSTORE_PASSWORD >"$LIST_OUT" 2>"$ERR_LOG"; then
+            echo "::error::Release signing alias configured in KEY_ALIAS was not found in the keystore (expected 'kanglesana')."
+            rm -f "$LIST_OUT" "$ERR_LOG"
+            exit 1
+          fi
+          if ! grep -q "PrivateKeyEntry" "$LIST_OUT"; then
+            echo "::error::The configured KEY_ALIAS exists but is not a PrivateKeyEntry suitable for signing."
+            rm -f "$LIST_OUT" "$ERR_LOG"
+            exit 1
+          fi
+          rm -f "$LIST_OUT" "$ERR_LOG"
+          echo "Configured KEY_ALIAS exists and is a PrivateKeyEntry."
+
+      - name: 5. Verify Private Key Password Unlocks Key
+        if: steps.signing_check.outputs.configured == 'true'
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set +x
+          KEYSTORE_FILE="${{ github.workspace }}/kanglesana-release.jks"
+          CSR_TMP="$(mktemp)"
+          ERR_LOG="$(mktemp)"
+          rm -f "$CSR_TMP"
+          if ! keytool -certreq -keystore "$KEYSTORE_FILE" -alias "$KEY_ALIAS" \
+            -storepass:env KEYSTORE_PASSWORD -keypass:env KEY_PASSWORD \
+            -file "$CSR_TMP" >/dev/null 2>"$ERR_LOG"; then
+            if grep -qiE "Given final block not properly padded|Cannot recover key|UnrecoverableKeyException" "$ERR_LOG"; then
+              echo "::error::Private key unlock failed (UnrecoverableKeyException). Verify KEY_PASSWORD matches the private key password for the keystore."
+            else
+              echo "::error::Private key unlock failed. Check KEYSTORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD consistency."
+            fi
+            rm -f "$CSR_TMP" "$ERR_LOG"
+            exit 1
+          fi
+          if [ ! -s "$CSR_TMP" ]; then
+            echo "::error::Private key unlock check produced no output."
+            rm -f "$CSR_TMP" "$ERR_LOG"
+            exit 1
+          fi
+          rm -f "$CSR_TMP" "$ERR_LOG"
+          echo "Private key unlock verified successfully with KEYSTORE_PASSWORD and KEY_PASSWORD."
+
       - name: Prepare client-only .env from repository variables/secrets
         run: |
+          set +x
           {
             echo "BGMCLOUD_API_BASE_URL=${{ secrets.BGMCLOUD_API_BASE_URL || 'UNCONFIGURED' }}"
             echo "UNITY_GAME_ID=${{ secrets.UNITY_GAME_ID || 'UNCONFIGURED' }}"
@@ -65,7 +194,7 @@ jobs:
           fi
           test -s debug.keystore
 
-      - name: Build Debug APK
+      - name: 6. Build Debug APK
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Verify Debug APK exists
@@ -78,37 +207,20 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30
 
-      - name: Check Release Signing Secrets
-        id: signing_check
+      - name: 7. Build Signed Release APK
+        if: steps.signing_check.outputs.configured == 'true'
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PATH: ${{ github.workspace }}/kanglesana-release.jks
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Release signing secrets not configured. Skipping signed release APK build."
-          fi
+          set +x
+          ./gradlew assembleRelease --stacktrace
 
-      - name: Decode Release Keystore
+      - name: Verify Signed Release APK exists
         if: steps.signing_check.outputs.configured == 'true'
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: |
-          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > my-upload-key.jks
-          test -s my-upload-key.jks
-
-      - name: Build Signed Release APK
-        if: steps.signing_check.outputs.configured == 'true'
-        env:
-          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew assembleRelease --stacktrace
+        run: ls -la app/build/outputs/apk/release/*.apk
 
       - name: Upload Signed Release APK artifact
         if: steps.signing_check.outputs.configured == 'true'
@@ -118,14 +230,14 @@ jobs:
           path: app/build/outputs/apk/release/*.apk
           retention-days: 30
 
-      - name: Remove temporary keystores and .env
+      - name: Clean up temporary keystores and .env
         if: always()
         run: |
-          rm -f my-upload-key.jks .env
+          rm -f "${{ github.workspace }}/kanglesana-release.jks" .env
           if [ "${DEBUG_KEYSTORE_CREATED:-false}" = "true" ]; then
             rm -f debug.keystore
           fi
 
       - name: Report build failure
         if: failure()
-        run: echo "::error::KangleiSana Android build failed. Inspect Gradle output above."
+        run: echo "::error::KangleiSana Android build failed. Inspect the step output above."
