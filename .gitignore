@@ -15,5 +15,10 @@
 .cxx
 local.properties
 .env
+backend/.env
+backend/.env.deploy
+backend/node_modules/
+backend/dist/
+*.jks
 debug.keystore
 .android-preview/
