@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.KangleiSana" parent="android:Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@color/black_pure</item>
+        <item name="android:statusBarColor">@color/black_pure</item>
+        <item name="android:navigationBarColor">@color/black_pure</item>
+    </style>
+    <style name="Theme.MyApplication" parent="Theme.KangleiSana" />
+</resources>

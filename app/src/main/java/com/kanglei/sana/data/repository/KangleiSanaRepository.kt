@@ -1,0 +1,450 @@
+package com.kanglei.sana.data.repository
+
+import com.kanglei.sana.core.config.BackendConfig
+import com.kanglei.sana.core.security.EncryptedMediaStorage
+import com.kanglei.sana.core.security.EncryptedPlaybackDescriptor
+import com.kanglei.sana.core.security.SessionTokenStore
+import com.kanglei.sana.core.security.StoredSession
+import com.kanglei.sana.data.local.BackendControlsEntity
+import com.kanglei.sana.data.local.CachedVideoEntity
+import com.kanglei.sana.data.local.KangleiSanaDatabase
+import com.kanglei.sana.data.local.SavedVideoEntity
+import com.kanglei.sana.data.local.WatchedHistoryEntity
+import com.kanglei.sana.data.remote.AdminOverviewResponse
+import com.kanglei.sana.data.remote.AdminUserDto
+import com.kanglei.sana.data.remote.AuthResponse
+import com.kanglei.sana.data.remote.BackendControlsDto
+import com.kanglei.sana.data.remote.BgmCloudApiService
+import com.kanglei.sana.data.remote.LoginRequest
+import com.kanglei.sana.data.remote.OfflineAuthorizeRequest
+import com.kanglei.sana.data.remote.RefreshRequest
+import com.kanglei.sana.data.remote.RewardVerifyRequest
+import com.kanglei.sana.data.remote.SecretCodeRequest
+import com.kanglei.sana.data.remote.UserStatusUpdateRequest
+import com.kanglei.sana.data.remote.VisibilityUpdateRequest
+import com.kanglei.sana.data.remote.WatchedUpdateRequest
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import retrofit2.HttpException
+import java.io.IOException
+
+enum class VideoStateFlag {
+    STREAMING,
+    WATCHED,
+    SAVED,
+    UNAVAILABLE
+}
+
+data class VideoModel(
+    val id: String,
+    val title: String,
+    val storageProject: String,
+    val bucketName: String,
+    val objectKey: String,
+    val durationMs: Long,
+    val sizeBytes: Long,
+    val width: Int,
+    val height: Int,
+    val visible: Boolean,
+    val available: Boolean,
+    val isWatched: Boolean,
+    val watchedProgressMs: Long,
+    val isSaved: Boolean,
+    val savedExpiresAtEpochMs: Long?
+) {
+    val aspectRatio: Float
+        get() = if (width > 0 && height > 0) width.toFloat() / height.toFloat() else 9f / 16f
+
+    val isLandscape: Boolean
+        get() = width > height
+}
+
+sealed interface RepoResult<out T> {
+    data class Success<T>(val data: T) : RepoResult<T>
+    data class Failure(
+        val message: String,
+        val requiresReauth: Boolean = false,
+        val unconfigured: Boolean = false
+    ) : RepoResult<Nothing>
+}
+
+class KangleiSanaRepository(
+    private val database: KangleiSanaDatabase,
+    private val sessionStore: SessionTokenStore,
+    private val encryptedStorage: EncryptedMediaStorage,
+    private val apiService: BgmCloudApiService?
+) {
+    private val catalogDao = database.catalogDao()
+    private val watchedDao = database.watchedHistoryDao()
+    private val savedDao = database.savedVideosDao()
+    private val controlsDao = database.controlsDao()
+
+    val isBackendConfigured: Boolean
+        get() = apiService != null && BackendConfig.isBackendConfigured()
+
+    fun observeCatalog(bucket: String? = null, query: String = ""): Flow<List<CachedVideoEntity>> =
+        catalogDao.observeFiltered(bucket = bucket, query = query.trim())
+
+    fun observeWatched(): Flow<List<WatchedHistoryEntity>> = watchedDao.observeAll()
+
+    fun observeSaved(): Flow<List<SavedVideoEntity>> = savedDao.observeAll()
+
+    fun observeControls(): Flow<BackendControlsEntity> = controlsDao.observe().map { entity ->
+        entity ?: BackendControlsEntity(
+            appAccessEnabled = true,
+            streamingEnabled = true,
+            offlineSaveEnabled = true,
+            offlineSaveExpiryHours = 72,
+            bannerAdsEnabled = true,
+            rewardedAdsEnabled = true,
+            requireRewardForOfflineSave = false,
+            totalVerifiedArchive = 1879,
+            totalUnavailableArchive = 1,
+            syncedAtEpochMs = 0L
+        )
+    }
+
+    suspend fun getSavedSession(): StoredSession? {
+        val current = sessionStore.read() ?: return null
+        if (current.isExpired || !current.isActive) {
+            return null
+        }
+        return current
+    }
+
+    suspend fun login(identifier: String, password: String): RepoResult<StoredSession> {
+        val api = apiService ?: return unconfiguredFailure()
+        if (identifier.isBlank() || password.isBlank()) {
+            return RepoResult.Failure("Username and password are required.")
+        }
+        return executeApiCall {
+            val res = api.login(LoginRequest(identifier.trim(), password))
+            persistAuth(res)
+        }
+    }
+
+    suspend fun loginWithSecretCode(code: String): RepoResult<StoredSession> {
+        val api = apiService ?: return unconfiguredFailure()
+        if (code.isBlank()) {
+            return RepoResult.Failure("Access code is required.")
+        }
+        return executeApiCall {
+            val res = api.loginWithSecretCode(SecretCodeRequest(code.trim()))
+            persistAuth(res)
+        }
+    }
+
+    suspend fun validateSession(): RepoResult<StoredSession> {
+        val api = apiService ?: return unconfiguredFailure()
+        val existing = sessionStore.read()
+            ?: return RepoResult.Failure("No active session.", requiresReauth = true)
+        return executeApiCall {
+            val status = try {
+                api.getSessionStatus()
+            } catch (e: HttpException) {
+                if (e.code() == 401 && existing.refreshToken.isNotBlank()) {
+                    val refreshed = api.refreshSession(RefreshRequest(existing.refreshToken))
+                    persistAuth(refreshed)
+                    api.getSessionStatus()
+                } else {
+                    throw e
+                }
+            }
+            if (status.revoked || !status.isActive || !status.controls.appAccessEnabled) {
+                sessionStore.clear()
+                throw RevokedSessionException(
+                    when {
+                        status.revoked -> "Session revoked by administrator."
+                        !status.isActive -> "Account deactivated."
+                        else -> "Application access disabled by administrator."
+                    }
+                )
+            }
+            saveControlsLocally(status.controls)
+            val updated = existing.copy(
+                username = status.username,
+                role = status.role,
+                isActive = status.isActive,
+                expiresAtEpochMs = status.expiresAtEpochMs
+            )
+            sessionStore.save(updated)
+            updated
+        }
+    }
+
+    suspend fun logout() {
+        runCatching { apiService?.logout() }
+        sessionStore.clear()
+    }
+
+    suspend fun refreshCatalog(
+        query: String? = null,
+        bucket: String? = null,
+        page: Int = 1,
+        pageSize: Int = 100
+    ): RepoResult<Int> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall {
+            val response = api.getCatalog(
+                query = query?.takeIf { it.isNotBlank() },
+                bucket = bucket?.takeIf { it.isNotBlank() },
+                page = page,
+                pageSize = pageSize
+            )
+            val now = System.currentTimeMillis()
+            val entities = response.items.map { item ->
+                CachedVideoEntity(
+                    id = item.id,
+                    title = item.title,
+                    storageProject = item.storageProject,
+                    bucketName = item.bucketName,
+                    objectKey = item.objectKey,
+                    durationMs = item.durationMs,
+                    sizeBytes = item.sizeBytes,
+                    width = item.width,
+                    height = item.height,
+                    visible = item.visible,
+                    available = item.available,
+                    sha256 = item.sha256,
+                    updatedAtEpochMs = now
+                )
+            }
+            if (page == 1 && query.isNullOrBlank() && bucket.isNullOrBlank()) {
+                catalogDao.clear()
+            }
+            catalogDao.upsertAll(entities)
+
+            val controls = api.getControls()
+            saveControlsLocally(controls, response.totalVerified, response.totalUnavailable)
+            entities.size
+        }
+    }
+
+    suspend fun requestStreamUrl(videoId: String): RepoResult<String> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall {
+            api.requestStreamUrl(videoId).signedUrl
+        }
+    }
+
+    /**
+     * Marks a video as WATCHED strictly separately from SAVED offline downloads.
+     */
+    suspend fun recordWatched(
+        video: CachedVideoEntity,
+        progressMs: Long,
+        completed: Boolean
+    ) {
+        val existing = watchedDao.getById(video.id)
+        val entry = WatchedHistoryEntity(
+            videoId = video.id,
+            title = video.title,
+            storageProject = video.storageProject,
+            durationMs = video.durationMs,
+            progressMs = maxOf(progressMs, existing?.progressMs ?: 0L),
+            watchCount = (existing?.watchCount ?: 0) + if (existing == null || completed) 1 else 0,
+            completed = completed || (existing?.completed == true),
+            lastWatchedAtEpochMs = System.currentTimeMillis(),
+            syncedToBackend = false
+        )
+        watchedDao.upsert(entry)
+
+        val api = apiService ?: return
+        runCatching {
+            api.recordWatched(video.id, WatchedUpdateRequest(progressMs, completed))
+            watchedDao.upsert(entry.copy(syncedToBackend = true))
+        }
+    }
+
+    suspend fun clearWatchedHistory() {
+        watchedDao.clearAll()
+    }
+
+    /**
+     * EXPLICIT Save action only.
+     * Authorizes offline save with backend, downloads stream, encrypts chunk-by-chunk with
+     * AES-256-GCM + Android Keystore envelope key inside private app storage.
+     */
+    suspend fun saveVideoOffline(
+        video: CachedVideoEntity,
+        rewardVerificationToken: String? = null,
+        onProgress: (Float) -> Unit
+    ): RepoResult<SavedVideoEntity> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall {
+            val auth = api.authorizeOfflineSave(
+                videoId = video.id,
+                request = OfflineAuthorizeRequest(rewardVerificationToken = rewardVerificationToken)
+            )
+            val result = encryptedStorage.downloadAndEncrypt(
+                videoId = video.id,
+                signedUrl = auth.signedDownloadUrl,
+                onProgress = onProgress
+            )
+            val entity = SavedVideoEntity(
+                videoId = video.id,
+                title = video.title,
+                storageProject = auth.storageProject,
+                durationMs = video.durationMs,
+                width = video.width,
+                height = video.height,
+                localFilePath = result.localFilePath,
+                plaintextSizeBytes = result.plaintextSizeBytes,
+                encryptedSizeBytes = result.encryptedSizeBytes,
+                wrappedDekCipherBase64 = result.wrappedDekCipherBase64,
+                wrappedDekIvBase64 = result.wrappedDekIvBase64,
+                baseNonceBase64 = result.baseNonceBase64,
+                sha256Hex = result.sha256Hex,
+                savedAtEpochMs = System.currentTimeMillis(),
+                expiresAtEpochMs = auth.expiresAtEpochMs
+            )
+            savedDao.upsert(entity)
+            entity
+        }
+    }
+
+    suspend fun deleteSavedVideo(videoId: String) {
+        val existing = savedDao.getById(videoId) ?: return
+        encryptedStorage.deleteEncryptedFile(existing.localFilePath)
+        savedDao.deleteById(videoId)
+    }
+
+    suspend fun purgeExpiredOfflineVideos(): Int {
+        val expired = savedDao.getExpired(System.currentTimeMillis())
+        expired.forEach { entry ->
+            encryptedStorage.deleteEncryptedFile(entry.localFilePath)
+            savedDao.deleteById(entry.videoId)
+        }
+        return expired.size
+    }
+
+    fun getEncryptedDescriptorBlocking(videoId: String): EncryptedPlaybackDescriptor? {
+        val entry = savedDao.getByIdBlocking(videoId) ?: return null
+        return EncryptedPlaybackDescriptor(
+            videoId = entry.videoId,
+            localFilePath = entry.localFilePath,
+            wrappedDekCipherBase64 = entry.wrappedDekCipherBase64,
+            wrappedDekIvBase64 = entry.wrappedDekIvBase64,
+            baseNonceBase64 = entry.baseNonceBase64,
+            expiresAtEpochMs = entry.expiresAtEpochMs
+        )
+    }
+
+    suspend fun verifyRewardedAd(adUnitId: String, completionToken: String): RepoResult<String> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall {
+            val res = api.verifyReward(RewardVerifyRequest(adUnitId, completionToken))
+            if (!res.verified || res.rewardVerificationToken.isNullOrBlank()) {
+                throw IllegalStateException("Reward verification rejected by backend.")
+            }
+            res.rewardVerificationToken
+        }
+    }
+
+    suspend fun fetchAdminOverview(): RepoResult<AdminOverviewResponse> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall {
+            val overview = api.getAdminOverview()
+            saveControlsLocally(overview.controls, overview.totalVerified, overview.totalUnavailable)
+            overview
+        }
+    }
+
+    suspend fun updateAdminControls(controls: BackendControlsDto): RepoResult<BackendControlsDto> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall {
+            val updated = api.updateControls(controls)
+            saveControlsLocally(updated)
+            updated
+        }
+    }
+
+    suspend fun setVideoVisibility(videoId: String, visible: Boolean): RepoResult<Unit> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall {
+            api.updateVideoVisibility(videoId, VisibilityUpdateRequest(visible))
+            catalogDao.updateVisibility(videoId, visible)
+        }
+    }
+
+    suspend fun fetchAdminUsers(): RepoResult<List<AdminUserDto>> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall { api.getAdminUsers() }
+    }
+
+    suspend fun setUserActive(userId: String, isActive: Boolean): RepoResult<AdminUserDto> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall { api.updateUserStatus(userId, UserStatusUpdateRequest(isActive)) }
+    }
+
+    suspend fun revokeSession(sessionId: String): RepoResult<Unit> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall { api.revokeSession(sessionId) }
+    }
+
+    private suspend fun persistAuth(res: AuthResponse): StoredSession {
+        val session = StoredSession(
+            sessionId = res.sessionId,
+            accessToken = res.accessToken,
+            refreshToken = res.refreshToken,
+            userId = res.userId,
+            username = res.username,
+            role = res.role,
+            isActive = res.isActive,
+            expiresAtEpochMs = res.expiresAtEpochMs
+        )
+        sessionStore.save(session)
+        return session
+    }
+
+    private suspend fun saveControlsLocally(
+        dto: BackendControlsDto,
+        totalVerified: Int = 1879,
+        totalUnavailable: Int = 1
+    ) {
+        controlsDao.upsert(
+            BackendControlsEntity(
+                appAccessEnabled = dto.appAccessEnabled,
+                streamingEnabled = dto.streamingEnabled,
+                offlineSaveEnabled = dto.offlineSaveEnabled,
+                offlineSaveExpiryHours = dto.offlineSaveExpiryHours,
+                bannerAdsEnabled = dto.bannerAdsEnabled,
+                rewardedAdsEnabled = dto.rewardedAdsEnabled,
+                requireRewardForOfflineSave = dto.requireRewardForOfflineSave,
+                totalVerifiedArchive = totalVerified,
+                totalUnavailableArchive = totalUnavailable,
+                syncedAtEpochMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    private fun unconfiguredFailure(): RepoResult.Failure = RepoResult.Failure(
+        message = "BGMCloud backend URL is not configured. Set BGMCLOUD_API_BASE_URL in .env / Secrets.",
+        unconfigured = true
+    )
+
+    private suspend fun <T> executeApiCall(block: suspend () -> T): RepoResult<T> {
+        return try {
+            RepoResult.Success(block())
+        } catch (e: RevokedSessionException) {
+            RepoResult.Failure(e.message ?: "Access revoked.", requiresReauth = true)
+        } catch (e: HttpException) {
+            when (e.code()) {
+                401 -> {
+                    sessionStore.clear()
+                    RepoResult.Failure("Session expired or revoked.", requiresReauth = true)
+                }
+                403 -> RepoResult.Failure("Access denied by BGMCloud policy (HTTP 403).")
+                404 -> RepoResult.Failure("Requested item is unavailable (HTTP 404).")
+                423 -> RepoResult.Failure("Feature disabled by administrator (HTTP 423).")
+                else -> RepoResult.Failure("Backend error (HTTP ${e.code()}).")
+            }
+        } catch (e: IOException) {
+            RepoResult.Failure("Cannot reach BGMCloud backend. Verify HTTPS URL and network.")
+        } catch (t: Throwable) {
+            RepoResult.Failure(t.message ?: "Unexpected error.")
+        }
+    }
+
+    private class RevokedSessionException(message: String) : Exception(message)
+}

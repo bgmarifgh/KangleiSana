@@ -1,0 +1,6 @@
+{
+  "name": "KangleiSana",
+  "description": "Minimal crimson-and-black secure video streaming and encrypted offline vault powered by BGMCloud.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
