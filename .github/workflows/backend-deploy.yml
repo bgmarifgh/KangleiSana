@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       deploy_to_neon:
-        description: "Deploy bgmcloud-api to Neon Functions (requires NEON_API_KEY and backend secrets configured)"
+        description: "Deploy bgmcloudapi to Neon Functions (requires NEON_API_KEY and backend secrets configured)"
         required: false
         default: false
         type: boolean
@@ -102,9 +102,10 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install Neon CLI and backend dependencies
+      - name: Install Neon CLI, @neon/config, and backend dependencies
         run: |
           npm install
+          npm install --no-save @neon/config@latest
           npm install -g neon@latest
 
       - name: Write ephemeral env file for Neon Function deployment (deleted after step)
@@ -158,6 +159,31 @@ jobs:
         env:
           NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
           NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          BGMCLOUD_API_SECRET: ${{ secrets.BGMCLOUD_API_SECRET }}
+          AUTH_SESSION_SECRET: ${{ secrets.AUTH_SESSION_SECRET }}
+          ADMIN_BOOTSTRAP_CODE: ${{ secrets.ADMIN_BOOTSTRAP_CODE }}
+          BGMCLOUD_01_ENDPOINT: ${{ secrets.BGMCLOUD_01_ENDPOINT }}
+          BGMCLOUD_01_ACCESS_KEY_ID: ${{ secrets.BGMCLOUD_01_ACCESS_KEY_ID }}
+          BGMCLOUD_01_SECRET_ACCESS_KEY: ${{ secrets.BGMCLOUD_01_SECRET_ACCESS_KEY }}
+          BGMCLOUD_01_BUCKET: ${{ secrets.BGMCLOUD_01_BUCKET || 'telegram-archive' }}
+          BGMCLOUD_02_ENDPOINT: ${{ secrets.BGMCLOUD_02_ENDPOINT }}
+          BGMCLOUD_02_ACCESS_KEY_ID: ${{ secrets.BGMCLOUD_02_ACCESS_KEY_ID }}
+          BGMCLOUD_02_SECRET_ACCESS_KEY: ${{ secrets.BGMCLOUD_02_SECRET_ACCESS_KEY }}
+          BGMCLOUD_02_BUCKET: ${{ secrets.BGMCLOUD_02_BUCKET || 'telegram-archive' }}
+          BGMCLOUD_03_ENDPOINT: ${{ secrets.BGMCLOUD_03_ENDPOINT }}
+          BGMCLOUD_03_ACCESS_KEY_ID: ${{ secrets.BGMCLOUD_03_ACCESS_KEY_ID }}
+          BGMCLOUD_03_SECRET_ACCESS_KEY: ${{ secrets.BGMCLOUD_03_SECRET_ACCESS_KEY }}
+          BGMCLOUD_03_BUCKET: ${{ secrets.BGMCLOUD_03_BUCKET || 'telegram-archive' }}
+          BGMCLOUD_04_ENDPOINT: ${{ secrets.BGMCLOUD_04_ENDPOINT }}
+          BGMCLOUD_04_ACCESS_KEY_ID: ${{ secrets.BGMCLOUD_04_ACCESS_KEY_ID }}
+          BGMCLOUD_04_SECRET_ACCESS_KEY: ${{ secrets.BGMCLOUD_04_SECRET_ACCESS_KEY }}
+          BGMCLOUD_04_BUCKET: ${{ secrets.BGMCLOUD_04_BUCKET || 'telegram-archive' }}
+          BGMCLOUD_05_ENDPOINT: ${{ secrets.BGMCLOUD_05_ENDPOINT }}
+          BGMCLOUD_05_ACCESS_KEY_ID: ${{ secrets.BGMCLOUD_05_ACCESS_KEY_ID }}
+          BGMCLOUD_05_SECRET_ACCESS_KEY: ${{ secrets.BGMCLOUD_05_SECRET_ACCESS_KEY }}
+          BGMCLOUD_05_BUCKET: ${{ secrets.BGMCLOUD_05_BUCKET || 'telegram-archive' }}
+          CORS_ALLOWED_ORIGIN: ${{ secrets.CORS_ALLOWED_ORIGIN }}
         run: neon deploy --project-id "$NEON_PROJECT_ID" --env .env.deploy
 
       - name: Cleanup ephemeral env file

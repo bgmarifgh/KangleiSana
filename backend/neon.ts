@@ -1,55 +1,54 @@
+import { defineConfig } from "@neon/config/v1";
+
 /**
- * Neon Functions configuration template for KangleiSana BGMCloud API.
- * Target region: AWS Asia Pacific (Singapore) — aws-ap-southeast-1.
+ * Neon Functions configuration for KangleiSana BGMCloud API.
+ * Preserves the existing Neon project and its region without overriding it.
  *
- * NOTE: Requires the official Neon CLI (`npm install -g neon@latest`) and
- * `@neon/config` package linked to the existing KangleiSana Neon project.
  * No secret values are ever stored in this file; all credentials must be
- * injected via `neon deploy --env <file>` or the Neon Console environment settings.
+ * provided via environment variables when running `neon deploy`.
  */
-export const neonFunctionConfig = {
-  region: "aws-ap-southeast-1",
+export default defineConfig({
   functions: {
-    "bgmcloud-api": {
+    bgmcloudapi: {
       name: "KangleiSana BGMCloud API",
       source: "./src/neon-function.ts",
-      // Branch DATABASE_URL is automatically injected by Neon Functions.
-      // Declare required custom secret variable names only (values stay in Neon env / --env):
-      requiredSecrets: [
-        "BGMCLOUD_API_SECRET",
-        "AUTH_SESSION_SECRET",
-        "ADMIN_BOOTSTRAP_CODE",
-        "BGMCLOUD_01_ENDPOINT",
-        "BGMCLOUD_01_ACCESS_KEY_ID",
-        "BGMCLOUD_01_SECRET_ACCESS_KEY",
-        "BGMCLOUD_01_BUCKET",
-        "BGMCLOUD_02_ENDPOINT",
-        "BGMCLOUD_02_ACCESS_KEY_ID",
-        "BGMCLOUD_02_SECRET_ACCESS_KEY",
-        "BGMCLOUD_02_BUCKET",
-        "BGMCLOUD_03_ENDPOINT",
-        "BGMCLOUD_03_ACCESS_KEY_ID",
-        "BGMCLOUD_03_SECRET_ACCESS_KEY",
-        "BGMCLOUD_03_BUCKET",
-        "BGMCLOUD_04_ENDPOINT",
-        "BGMCLOUD_04_ACCESS_KEY_ID",
-        "BGMCLOUD_04_SECRET_ACCESS_KEY",
-        "BGMCLOUD_04_BUCKET",
-        "BGMCLOUD_05_ENDPOINT",
-        "BGMCLOUD_05_ACCESS_KEY_ID",
-        "BGMCLOUD_05_SECRET_ACCESS_KEY",
-        "BGMCLOUD_05_BUCKET",
-      ],
-      optionalConfig: [
-        "NEON_DATABASE_URL",
-        "PORT",
-        "SESSION_TTL_HOURS",
-        "STREAM_URL_TTL_SECONDS",
-        "DOWNLOAD_URL_TTL_SECONDS",
-        "CORS_ALLOWED_ORIGIN",
-      ],
+      runtime: "nodejs24",
+      env: {
+        // Core backend & authentication secrets (REQUIRED)
+        BGMCLOUD_API_SECRET: { value: process.env.BGMCLOUD_API_SECRET, required: true },
+        AUTH_SESSION_SECRET: { value: process.env.AUTH_SESSION_SECRET, required: true },
+        ADMIN_BOOTSTRAP_CODE: { value: process.env.ADMIN_BOOTSTRAP_CODE, required: true },
+
+        // Five existing read-only bgmCloud S3 storage projects (REQUIRED)
+        BGMCLOUD_01_ENDPOINT: { value: process.env.BGMCLOUD_01_ENDPOINT, required: true },
+        BGMCLOUD_01_ACCESS_KEY_ID: { value: process.env.BGMCLOUD_01_ACCESS_KEY_ID, required: true },
+        BGMCLOUD_01_SECRET_ACCESS_KEY: { value: process.env.BGMCLOUD_01_SECRET_ACCESS_KEY, required: true },
+        BGMCLOUD_01_BUCKET: { value: process.env.BGMCLOUD_01_BUCKET, required: true },
+
+        BGMCLOUD_02_ENDPOINT: { value: process.env.BGMCLOUD_02_ENDPOINT, required: true },
+        BGMCLOUD_02_ACCESS_KEY_ID: { value: process.env.BGMCLOUD_02_ACCESS_KEY_ID, required: true },
+        BGMCLOUD_02_SECRET_ACCESS_KEY: { value: process.env.BGMCLOUD_02_SECRET_ACCESS_KEY, required: true },
+        BGMCLOUD_02_BUCKET: { value: process.env.BGMCLOUD_02_BUCKET, required: true },
+
+        BGMCLOUD_03_ENDPOINT: { value: process.env.BGMCLOUD_03_ENDPOINT, required: true },
+        BGMCLOUD_03_ACCESS_KEY_ID: { value: process.env.BGMCLOUD_03_ACCESS_KEY_ID, required: true },
+        BGMCLOUD_03_SECRET_ACCESS_KEY: { value: process.env.BGMCLOUD_03_SECRET_ACCESS_KEY, required: true },
+        BGMCLOUD_03_BUCKET: { value: process.env.BGMCLOUD_03_BUCKET, required: true },
+
+        BGMCLOUD_04_ENDPOINT: { value: process.env.BGMCLOUD_04_ENDPOINT, required: true },
+        BGMCLOUD_04_ACCESS_KEY_ID: { value: process.env.BGMCLOUD_04_ACCESS_KEY_ID, required: true },
+        BGMCLOUD_04_SECRET_ACCESS_KEY: { value: process.env.BGMCLOUD_04_SECRET_ACCESS_KEY, required: true },
+        BGMCLOUD_04_BUCKET: { value: process.env.BGMCLOUD_04_BUCKET, required: true },
+
+        BGMCLOUD_05_ENDPOINT: { value: process.env.BGMCLOUD_05_ENDPOINT, required: true },
+        BGMCLOUD_05_ACCESS_KEY_ID: { value: process.env.BGMCLOUD_05_ACCESS_KEY_ID, required: true },
+        BGMCLOUD_05_SECRET_ACCESS_KEY: { value: process.env.BGMCLOUD_05_SECRET_ACCESS_KEY, required: true },
+        BGMCLOUD_05_BUCKET: { value: process.env.BGMCLOUD_05_BUCKET, required: true },
+
+        // Optional configuration (Neon Functions auto-injects branch DATABASE_URL)
+        NEON_DATABASE_URL: { value: process.env.NEON_DATABASE_URL, required: false },
+        CORS_ALLOWED_ORIGIN: { value: process.env.CORS_ALLOWED_ORIGIN, required: false },
+      },
     },
   },
-} as const;
-
-export default neonFunctionConfig;
+});
