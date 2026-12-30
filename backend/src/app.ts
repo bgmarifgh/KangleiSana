@@ -5,6 +5,7 @@ import { DbQueryFn, isDatabaseConfigured, query as defaultQuery } from "./db.js"
 import {
   clampPresignTtl,
   createS3StorageService,
+  inferVideoMimeType,
   isValidStorageProjectId,
   STORAGE_REGION,
   StorageProjectId,
@@ -562,11 +563,27 @@ export function createApp(deps: AppDependencies = {}): Express {
       String(video.object_key),
       streamTtlSec
     );
+    let headContentType: string | null = null;
+    let headSizeBytes: number | null = null;
+    try {
+      const head = await storage.headArchiveObject(
+        video.storage_project as StorageProjectId,
+        String(video.bucket_name),
+        String(video.object_key)
+      );
+      headContentType = head.contentType;
+      headSizeBytes = head.sizeBytes > 0 ? head.sizeBytes : null;
+    } catch {
+      // Non-fatal: presigned GET still works even if HEAD metadata probe is unavailable
+    }
+    const contentType = inferVideoMimeType(String(video.object_key), headContentType);
     res.json({
       videoId: String(video.id),
       signedUrl,
       storageProject: String(video.storage_project),
       expiresAtEpochMs: Date.now() + streamTtlSec * 1000,
+      contentType,
+      sizeBytes: headSizeBytes,
     });
   });
 

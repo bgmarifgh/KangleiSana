@@ -2,6 +2,7 @@ package com.kanglei.sana.ui.screens
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.view.LayoutInflater
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
@@ -20,10 +21,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
@@ -33,6 +32,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.ZoomOutMap
@@ -44,14 +44,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,12 +65,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -76,7 +82,10 @@ import com.kanglei.sana.core.security.EncryptedPlaybackDescriptor
 import com.kanglei.sana.core.security.KeystoreCryptoManager
 import com.kanglei.sana.data.local.BackendControlsEntity
 import com.kanglei.sana.data.local.CachedVideoEntity
+import com.kanglei.sana.data.repository.StreamUrlTicket
+import com.kanglei.sana.player.PlaybackDiagnostics
 import com.kanglei.sana.player.PlayerFactory
+import com.kanglei.sana.ui.PlaybackRestoreTarget
 import com.kanglei.sana.ui.components.StateChip
 import com.kanglei.sana.ui.components.formatDuration
 import com.kanglei.sana.ui.theme.CrimsonDeep
@@ -88,9 +97,10 @@ import okhttp3.OkHttpClient
 /**
  * TikTok-style vertical full-screen video feed.
  * - Portrait & landscape support WITHOUT cropping (RESIZE_MODE_FIT).
- * - Pinch-to-zoom (1x..4x) and reposition/pan gestures.
- * - Swipe navigation with limited preloading (current + next only).
- * - Shuffle and sequential playback toggle.
+ * - TextureView surface so pinch-to-zoom (1x..4x) & pan transforms render cleanly inside VerticalPager.
+ * - Clean media OkHttpClient (zero Bearer headers on S3 signed URLs) + MIME sniffing for extensionless objects.
+ * - Secret-safe diagnostics + actionable error message + RETRY with forced fresh signed URL.
+ * - Exact timestamp & play/pause state restoration after mandatory re-authentication.
  * - Strictly ZERO ads over full-screen video.
  * - Streaming marks video WATCHED only; NEVER triggers offline saving.
  */
@@ -104,10 +114,21 @@ fun FeedScreen(
     savingProgress: Map<String, Float>,
     shuffleMode: Boolean,
     controls: BackendControlsEntity,
-    okHttpClient: OkHttpClient,
+    mediaOkHttpClient: OkHttpClient,
     cryptoManager: KeystoreCryptoManager,
     descriptorProvider: (String) -> EncryptedPlaybackDescriptor?,
-    resolveStreamUrl: suspend (String) -> String?,
+    resolveStreamTicket: suspend (String, Boolean) -> StreamUrlTicket?,
+    restoreTarget: PlaybackRestoreTarget? = null,
+    onRestoreConsumed: (Long) -> Unit = {},
+    onPlaybackSnapshot: (
+        videoId: String,
+        title: String,
+        storageProject: String,
+        isOfflineEncrypted: Boolean,
+        positionMs: Long,
+        wasPlaying: Boolean,
+        forcePersist: Boolean
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
     onMarkWatched: (CachedVideoEntity, Long, Boolean) -> Unit,
     onSaveVideo: (CachedVideoEntity) -> Unit,
     onToggleShuffle: () -> Unit,
@@ -125,9 +146,27 @@ fun FeedScreen(
         }
     }
 
-    val orderedVideos = remember(videos, shuffleMode) {
+    val orderedVideos = remember(videos, shuffleMode, restoreTarget?.token) {
         val playable = videos.filter { it.available }
-        if (shuffleMode) playable.shuffled() else playable
+        if (!shuffleMode) {
+            playable
+        } else {
+            val shuffled = playable.shuffled()
+            val targetId = restoreTarget?.videoId
+            if (targetId != null) {
+                val targetItem = shuffled.firstOrNull { it.id == targetId }
+                if (targetItem != null) {
+                    val idx = startIndex.coerceIn(0, shuffled.lastIndex)
+                    val remaining = shuffled.filterNot { it.id == targetId }.toMutableList()
+                    remaining.add(idx.coerceIn(0, remaining.size), targetItem)
+                    remaining
+                } else {
+                    shuffled
+                }
+            } else {
+                shuffled
+            }
+        }
     }
 
     if (orderedVideos.isEmpty()) {
@@ -158,85 +197,245 @@ fun FeedScreen(
         return
     }
 
-    val initialPage = startIndex.coerceIn(0, orderedVideos.lastIndex)
+    val initialPage = remember(restoreTarget?.token, startIndex, orderedVideos.size) {
+        val byRestore = restoreTarget?.let { t ->
+            orderedVideos.indexOfFirst { it.id == t.videoId }.takeIf { it >= 0 }
+        }
+        (byRestore ?: startIndex).coerceIn(0, orderedVideos.lastIndex)
+    }
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { orderedVideos.size })
     var muted by remember { mutableStateOf(false) }
 
     val player = remember {
         PlayerFactory.create(
             context = context,
-            okHttpClient = okHttpClient,
+            mediaOkHttpClient = mediaOkHttpClient,
             cryptoManager = cryptoManager,
             descriptorProvider = descriptorProvider
         ).apply {
             repeatMode = Player.REPEAT_MODE_ONE
-            playWhenReady = true
+            playWhenReady = restoreTarget?.wasPlaying ?: true
         }
     }
 
-    DisposableEffect(player) {
-        onDispose { player.release() }
-    }
-
+    val currentVideo = orderedVideos[pagerState.currentPage.coerceIn(0, orderedVideos.lastIndex)]
+    var retryNonce by remember(currentVideo.id) { mutableIntStateOf(0) }
+    var activeSourceUri by remember { mutableStateOf("") }
     var currentUrlError by remember { mutableStateOf<String?>(null) }
     var isBuffering by remember { mutableStateOf(true) }
-    var isPlaying by remember { mutableStateOf(true) }
-    var positionMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember { mutableLongStateOf(0L) }
+    var isPlaying by remember { mutableStateOf(restoreTarget?.wasPlaying ?: true) }
+    var hasReachedReady by remember(currentVideo.id) { mutableStateOf(false) }
+    var positionMs by remember {
+        mutableLongStateOf(
+            if (restoreTarget?.videoId == currentVideo.id) restoreTarget.positionMs else 0L
+        )
+    }
+    var durationMs by remember { mutableLongStateOf(currentVideo.durationMs) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var appliedRestoreToken by remember { mutableStateOf<Long?>(null) }
 
-    val currentVideo = orderedVideos[pagerState.currentPage]
+    val latestVideo by rememberUpdatedState(currentVideo)
+    val latestSavedIds by rememberUpdatedState(savedIds)
+    val latestRestoreTarget by rememberUpdatedState(restoreTarget)
+    val latestOnRestoreConsumed by rememberUpdatedState(onRestoreConsumed)
+    val latestOnSnapshot by rememberUpdatedState(onPlaybackSnapshot)
+    val latestSourceUri by rememberUpdatedState(activeSourceUri)
 
-    // Reset zoom & load active video + limited preload for next item URL only
-    LaunchedEffect(pagerState.currentPage, currentVideo.id) {
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                val vid = latestVideo
+                val dur = player.duration.coerceAtLeast(0L)
+                if (dur > 0L) durationMs = dur
+                PlaybackDiagnostics.logStateChange(vid.id, playbackState, player.playWhenReady, dur)
+
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> {
+                        if (currentUrlError == null) isBuffering = true
+                    }
+                    Player.STATE_READY -> {
+                        hasReachedReady = true
+                        isBuffering = false
+                        val pending = latestRestoreTarget
+                        if (pending != null && pending.videoId == vid.id && appliedRestoreToken != pending.token) {
+                            val clampedPos = if (dur > 0L) pending.positionMs.coerceIn(0L, dur) else pending.positionMs.coerceAtLeast(0L)
+                            player.seekTo(clampedPos)
+                            player.playWhenReady = pending.wasPlaying
+                            if (pending.wasPlaying) player.play() else player.pause()
+                            positionMs = clampedPos
+                            isPlaying = pending.wasPlaying
+                            appliedRestoreToken = pending.token
+                            latestOnRestoreConsumed(pending.token)
+                            latestOnSnapshot(
+                                vid.id,
+                                vid.title,
+                                vid.storageProject,
+                                vid.id in latestSavedIds,
+                                clampedPos,
+                                pending.wasPlaying,
+                                true
+                            )
+                        }
+                    }
+                    Player.STATE_ENDED, Player.STATE_IDLE -> {
+                        isBuffering = false
+                    }
+                }
+            }
+
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+                val vid = latestVideo
+                val pending = latestRestoreTarget
+                val awaitingRestore = pending != null && pending.videoId == vid.id && appliedRestoreToken != pending.token
+                if (!awaitingRestore && hasReachedReady) {
+                    latestOnSnapshot(
+                        vid.id,
+                        vid.title,
+                        vid.storageProject,
+                        vid.id in latestSavedIds,
+                        player.currentPosition.coerceAtLeast(0L),
+                        playing,
+                        true
+                    )
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val vid = latestVideo
+                PlaybackDiagnostics.logPlaybackError(vid.id, latestSourceUri, error)
+                currentUrlError = PlaybackDiagnostics.describePlaybackError(error)
+                isBuffering = false
+                isPlaying = false
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                PlaybackDiagnostics.logTracks(latestVideo.id, tracks)
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                PlaybackDiagnostics.logVideoSize(latestVideo.id, videoSize)
+            }
+
+            override fun onRenderedFirstFrame() {
+                isBuffering = false
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            val vid = latestVideo
+            val pending = latestRestoreTarget
+            val awaitingRestore = pending != null && pending.videoId == vid.id && appliedRestoreToken != pending.token
+            if (!awaitingRestore && hasReachedReady) {
+                latestOnSnapshot(
+                    vid.id,
+                    vid.title,
+                    vid.storageProject,
+                    vid.id in latestSavedIds,
+                    player.currentPosition.coerceAtLeast(0L),
+                    player.playWhenReady,
+                    true
+                )
+            }
+            player.removeListener(listener)
+            player.release()
+        }
+    }
+
+    // Reset zoom & load active video + limited preload for immediate next item URL only
+    LaunchedEffect(pagerState.currentPage, currentVideo.id, retryNonce) {
         zoomScale = 1f
         panOffset = Offset.Zero
         currentUrlError = null
         isBuffering = true
-        if (!controls.streamingEnabled && currentVideo.id !in savedIds) {
+        hasReachedReady = false
+
+        val isSaved = currentVideo.id in savedIds
+        if (!controls.streamingEnabled && !isSaved) {
             currentUrlError = "Streaming disabled by administrator."
+            isBuffering = false
             player.stop()
             return@LaunchedEffect
         }
 
-        val targetUri = if (currentVideo.id in savedIds) {
-            "ksvault://${currentVideo.id}"
-        } else {
-            resolveStreamUrl(currentVideo.id)
-        }
+        val forceRefresh = retryNonce > 0
+        val ticket = if (isSaved) null else resolveStreamTicket(currentVideo.id, forceRefresh)
+        val targetUri = if (isSaved) "ksvault://${currentVideo.id}" else ticket?.signedUrl
         if (targetUri.isNullOrBlank()) {
-            currentUrlError = "Stream URL unavailable."
+            currentUrlError = "Stream URL unavailable. Tap Retry to request a fresh link."
             isBuffering = false
+            player.stop()
             return@LaunchedEffect
         }
 
-        player.setMediaItem(MediaItem.fromUri(targetUri))
+        activeSourceUri = targetUri
+        val pending = restoreTarget?.takeIf { it.videoId == currentVideo.id && appliedRestoreToken != it.token }
+        val shouldPlay = pending?.wasPlaying ?: true
+        val mediaItem = PlayerFactory.buildMediaItem(
+            uriString = targetUri,
+            objectKey = currentVideo.objectKey,
+            contentType = ticket?.contentType
+        )
+
+        player.setMediaItem(mediaItem)
+        if (pending != null && pending.positionMs > 0L) {
+            player.seekTo(pending.positionMs)
+            positionMs = pending.positionMs
+        } else {
+            positionMs = 0L
+        }
         player.volume = if (muted) 0f else 1f
+        player.playWhenReady = shouldPlay
+        isPlaying = shouldPlay
         player.prepare()
-        player.play()
+        if (shouldPlay) {
+            player.play()
+        } else {
+            player.pause()
+        }
 
         // Limited preloading: warm signed URL for immediate next video only
         val nextIndex = pagerState.currentPage + 1
         if (nextIndex < orderedVideos.size) {
             val next = orderedVideos[nextIndex]
             if (next.id !in savedIds) {
-                resolveStreamUrl(next.id)
+                resolveStreamTicket(next.id, false)
             }
         }
     }
 
-    // Track progress & record WATCHED state strictly separate from SAVED
+    // Track progress, persist snapshots periodically, and record WATCHED state strictly separate from SAVED
     LaunchedEffect(player, currentVideo.id) {
         var reportedWatched = false
+        var lastSnapshotMs = 0L
         while (true) {
-            positionMs = player.currentPosition.coerceAtLeast(0L)
-            durationMs = player.duration.coerceAtLeast(0L)
-            isPlaying = player.isPlaying
-            isBuffering = player.playbackState == Player.STATE_BUFFERING
-            if (!reportedWatched && positionMs >= 4_000L) {
+            val curPos = player.currentPosition.coerceAtLeast(0L)
+            val dur = player.duration.coerceAtLeast(0L)
+            val pending = latestRestoreTarget
+            val awaitingRestore = pending != null && pending.videoId == currentVideo.id && appliedRestoreToken != pending.token
+
+            if (!awaitingRestore && (hasReachedReady || curPos > 0L)) {
+                positionMs = curPos
+                if (dur > 0L) durationMs = dur
+                isPlaying = player.isPlaying
+                val now = System.currentTimeMillis()
+                if (now - lastSnapshotMs >= 1_000L) {
+                    lastSnapshotMs = now
+                    latestOnSnapshot(
+                        currentVideo.id,
+                        currentVideo.title,
+                        currentVideo.storageProject,
+                        currentVideo.id in latestSavedIds,
+                        curPos,
+                        player.playWhenReady,
+                        false
+                    )
+                }
+            }
+            if (!awaitingRestore && !reportedWatched && curPos >= 4_000L) {
                 reportedWatched = true
-                onMarkWatched(currentVideo, positionMs, false)
+                onMarkWatched(currentVideo, curPos, false)
             }
             delay(500L)
         }
@@ -253,7 +452,6 @@ fun FeedScreen(
             userScrollEnabled = zoomScale <= 1.05f,
             modifier = Modifier.fillMaxSize()
         ) { page ->
-            val video = orderedVideos[page]
             val isCurrentPage = page == pagerState.currentPage
             Box(
                 modifier = Modifier
@@ -263,7 +461,9 @@ fun FeedScreen(
                         if (!isCurrentPage) return@pointerInput
                         detectTapGestures(
                             onTap = {
-                                if (player.isPlaying) player.pause() else player.play()
+                                if (currentUrlError == null) {
+                                    if (player.isPlaying) player.pause() else player.play()
+                                }
                             },
                             onDoubleTap = {
                                 if (zoomScale > 1.2f) {
@@ -292,7 +492,7 @@ fun FeedScreen(
                 if (isCurrentPage) {
                     AndroidView(
                         factory = { ctx ->
-                            PlayerView(ctx).apply {
+                            (LayoutInflater.from(ctx).inflate(R.layout.view_texture_player, null) as PlayerView).apply {
                                 useController = false
                                 resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                                 setBackgroundColor(android.graphics.Color.BLACK)
@@ -302,6 +502,9 @@ fun FeedScreen(
                         update = { view ->
                             if (view.player !== player) view.player = player
                             view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        },
+                        onRelease = { view ->
+                            if (view.player === player) view.player = null
                         },
                         modifier = Modifier
                             .fillMaxSize()
@@ -322,17 +525,48 @@ fun FeedScreen(
                 }
 
                 if (isCurrentPage && currentUrlError != null) {
-                    Box(
+                    Column(
                         modifier = Modifier
+                            .padding(horizontal = 24.dp)
                             .border(1.5.dp, CrimsonDeep)
                             .background(PureBlack)
-                            .padding(16.dp)
+                            .padding(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
                             text = currentUrlError ?: "",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = CrimsonDeep
+                            color = CrimsonDeep,
+                            textAlign = TextAlign.Center
                         )
+                        Row(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .background(CrimsonDeep)
+                                .clickable {
+                                    currentUrlError = null
+                                    isBuffering = true
+                                    retryNonce++
+                                }
+                                .padding(horizontal = 16.dp, vertical = 10.dp)
+                                .testTag("feed_retry_button"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Retry playback",
+                                tint = PureBlack
+                            )
+                            Text(
+                                text = "RETRY",
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = PureBlack
+                            )
+                        }
                     }
                 }
             }
@@ -525,7 +759,15 @@ fun FeedScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
-                    onClick = { if (player.isPlaying) player.pause() else player.play() }
+                    onClick = {
+                        if (currentUrlError == null) {
+                            if (player.isPlaying) player.pause() else player.play()
+                        } else {
+                            currentUrlError = null
+                            isBuffering = true
+                            retryNonce++
+                        }
+                    }
                 ) {
                     Icon(
                         imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
@@ -544,7 +786,22 @@ fun FeedScreen(
                     value = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f,
                     onValueChange = { fraction ->
                         if (durationMs > 0L) {
-                            player.seekTo((fraction * durationMs).toLong())
+                            val target = (fraction * durationMs).toLong()
+                            positionMs = target
+                            player.seekTo(target)
+                        }
+                    },
+                    onValueChangeFinished = {
+                        if (hasReachedReady) {
+                            latestOnSnapshot(
+                                currentVideo.id,
+                                currentVideo.title,
+                                currentVideo.storageProject,
+                                currentVideo.id in latestSavedIds,
+                                player.currentPosition.coerceAtLeast(0L),
+                                player.playWhenReady,
+                                true
+                            )
                         }
                     },
                     colors = SliderDefaults.colors(

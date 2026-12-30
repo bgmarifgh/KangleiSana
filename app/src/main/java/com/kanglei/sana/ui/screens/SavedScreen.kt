@@ -233,6 +233,7 @@ fun SavedScreen(
         // Unity Banner Ad strictly on Saved Videos screen bottom (never over full-screen video)
         UnityBannerSlot(
             enabledByBackend = controls.bannerAdsEnabled,
+            adsManager = adsManager,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
         )
     }

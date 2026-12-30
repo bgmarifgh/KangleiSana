@@ -59,6 +59,20 @@ data class VideoModel(
         get() = width > height
 }
 
+data class StreamUrlTicket(
+    val signedUrl: String,
+    val expiresAtEpochMs: Long,
+    val storageProject: String,
+    val contentType: String? = null,
+    val sizeBytes: Long? = null
+) {
+    fun isUsable(nowEpochMs: Long = System.currentTimeMillis()): Boolean {
+        if (signedUrl.isBlank()) return false
+        // Refresh 60 seconds before backend presigned URL expiration
+        return nowEpochMs < (expiresAtEpochMs - 60_000L)
+    }
+}
+
 sealed interface RepoResult<out T> {
     data class Success<T>(val data: T) : RepoResult<T>
     data class Failure(
@@ -220,12 +234,28 @@ class KangleiSanaRepository(
         }
     }
 
-    suspend fun requestStreamUrl(videoId: String): RepoResult<String> {
+    suspend fun requestStreamTicket(videoId: String): RepoResult<StreamUrlTicket> {
         val api = apiService ?: return unconfiguredFailure()
         return executeApiCall {
-            api.requestStreamUrl(videoId).signedUrl
+            val res = api.requestStreamUrl(videoId)
+            StreamUrlTicket(
+                signedUrl = res.signedUrl,
+                expiresAtEpochMs = res.expiresAtEpochMs,
+                storageProject = res.storageProject,
+                contentType = res.contentType,
+                sizeBytes = res.sizeBytes
+            )
         }
     }
+
+    suspend fun requestStreamUrl(videoId: String): RepoResult<String> {
+        return when (val ticket = requestStreamTicket(videoId)) {
+            is RepoResult.Success -> RepoResult.Success(ticket.data.signedUrl)
+            is RepoResult.Failure -> ticket
+        }
+    }
+
+    suspend fun getSavedVideoById(videoId: String): SavedVideoEntity? = savedDao.getById(videoId)
 
     /**
      * Marks a video as WATCHED strictly separately from SAVED offline downloads.

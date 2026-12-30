@@ -149,6 +149,39 @@ export function clampPresignTtl(seconds: number): number {
   return Math.min(3600, Math.max(60, Math.floor(seconds)));
 }
 
+const EXTENSION_MIME_MAP: Record<string, string> = {
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  mov: "video/quicktime",
+  mkv: "video/x-matroska",
+  webm: "video/webm",
+  avi: "video/x-msvideo",
+  ts: "video/mp2t",
+  m3u8: "application/x-mpegURL",
+  "3gp": "video/3gpp",
+  mpg: "video/mpeg",
+  mpeg: "video/mpeg",
+};
+
+/**
+ * Infers a reliable video MIME type from S3 Content-Type metadata or object key extension.
+ * Returns null for extensionless / application/octet-stream objects so clients use byte sniffing.
+ */
+export function inferVideoMimeType(objectKey: string, headerContentType?: string | null): string | null {
+  const cleanHeader = headerContentType?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (cleanHeader.startsWith("video/") && cleanHeader !== "video/octet-stream") {
+    return cleanHeader;
+  }
+  const cleanKey = objectKey.split("?")[0].trim().toLowerCase();
+  const fileName = cleanKey.slice(cleanKey.lastIndexOf("/") + 1);
+  const dot = fileName.lastIndexOf(".");
+  if (dot >= 0 && dot < fileName.length - 1) {
+    const ext = fileName.slice(dot + 1);
+    return EXTENSION_MIME_MAP[ext] ?? null;
+  }
+  return null;
+}
+
 function loadConfig(id: StorageProjectId, prefix: string, env: NodeJS.ProcessEnv): BucketConfig | null {
   const endpoint = env[`${prefix}_ENDPOINT`]?.trim() ?? "";
   const accessKeyId = env[`${prefix}_ACCESS_KEY_ID`]?.trim() ?? "";

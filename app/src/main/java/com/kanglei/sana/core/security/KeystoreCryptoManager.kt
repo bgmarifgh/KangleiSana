@@ -22,7 +22,7 @@ data class WrappedKey(
  * Per-file Data Encryption Keys (DEKs) are wrapped by the master key so chunked offline
  * video encryption can use unique derived nonces per chunk with random-access seeking.
  */
-class KeystoreCryptoManager(
+open class KeystoreCryptoManager(
     private val keyAlias: String = DEFAULT_KEY_ALIAS
 ) {
     private val secureRandom = SecureRandom()
@@ -61,7 +61,7 @@ class KeystoreCryptoManager(
         return nonce
     }
 
-    fun wrapKey(rawDek: ByteArray, associatedData: ByteArray? = null): WrappedKey {
+    open fun wrapKey(rawDek: ByteArray, associatedData: ByteArray? = null): WrappedKey {
         val masterKey = getOrCreateMasterKey()
         val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, masterKey)
@@ -73,7 +73,7 @@ class KeystoreCryptoManager(
         )
     }
 
-    fun unwrapKey(wrapped: WrappedKey, associatedData: ByteArray? = null): ByteArray {
+    open fun unwrapKey(wrapped: WrappedKey, associatedData: ByteArray? = null): ByteArray {
         val masterKey = getOrCreateMasterKey()
         val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
         val iv = Base64.decode(wrapped.ivBase64, Base64.NO_WRAP)

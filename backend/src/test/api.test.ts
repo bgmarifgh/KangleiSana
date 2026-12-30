@@ -8,6 +8,7 @@ import type { DbQueryFn } from "../db.js";
 import {
   clampPresignTtl,
   createS3StorageService,
+  inferVideoMimeType,
   STORAGE_REGION,
   StorageProjectId,
   StorageService,
@@ -573,8 +574,15 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       headers: { Authorization: `Bearer ${user.accessToken}` },
     });
     assert.equal(streamRes.status, 200);
-    const streamBody = (await streamRes.json()) as { signedUrl: string; storageProject: string };
+    const streamBody = (await streamRes.json()) as {
+      signedUrl: string;
+      storageProject: string;
+      contentType: string | null;
+      sizeBytes: number | null;
+    };
     assert.equal(streamBody.storageProject, "bgmCloud-01");
+    assert.equal(streamBody.contentType, "video/mp4");
+    assert.equal(streamBody.sizeBytes, 1024000);
     assert.match(streamBody.signedUrl, /X-Amz-Expires=600/);
     assert.equal(offlineAuths.length, 0);
 
@@ -583,6 +591,74 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       headers: { Authorization: `Bearer ${user.accessToken}` },
     });
     assert.equal(unavailable.status, 404);
+  });
+
+  it("infers reliable video MIME types and falls back safely for extensionless/octet-stream objects and HEAD failures", async () => {
+    assert.equal(inferVideoMimeType("archive/clip.mp4", null), "video/mp4");
+    assert.equal(inferVideoMimeType("archive/clip.MKV", "application/octet-stream"), "video/x-matroska");
+    assert.equal(inferVideoMimeType("archive/12345", "video/mp4; charset=utf-8"), "video/mp4");
+    assert.equal(inferVideoMimeType("archive/12345", "application/octet-stream"), null);
+    assert.equal(inferVideoMimeType("archive/12345", "video/octet-stream"), null);
+    assert.equal(inferVideoMimeType("archive/v1.0/12345", null), null);
+
+    // Verify stream-url still succeeds when HEAD metadata probe throws
+    resetState(true);
+    videos.push({
+      id: "vid-extless",
+      title: "Extensionless Clip",
+      storage_project: "bgmCloud-03",
+      bucket_name: "telegram-archive",
+      object_key: "archive/987654321",
+      duration_ms: 15000,
+      size_bytes: 204800,
+      width: 720,
+      height: 1280,
+      visible: true,
+      available: true,
+      sha256: null,
+    });
+    const fallbackStorage: StorageService = {
+      ...fakeStorage,
+      async headArchiveObject() {
+        throw new Error("HEAD forbidden by bucket policy");
+      },
+    };
+    const fallbackApp = createApp({
+      dbQuery: fakeQuery,
+      storage: fallbackStorage,
+      env: {
+        NEON_DATABASE_URL: `postgresql://user:${dummyEnvSecret}@ep-test.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`,
+        BGMCLOUD_API_SECRET: dummyEnvSecret,
+        AUTH_SESSION_SECRET: dummyEnvSecret,
+        ADMIN_BOOTSTRAP_CODE: bootstrapCode,
+        CORS_ALLOWED_ORIGIN: "https://console.kangleisana.local",
+        STREAM_URL_TTL_SECONDS: "600",
+        DOWNLOAD_URL_TTL_SECONDS: "180",
+      },
+    });
+    const tmpServer = http.createServer(fallbackApp);
+    await new Promise<void>((resolve) => tmpServer.listen(0, "127.0.0.1", resolve));
+    const addr = tmpServer.address();
+    assert(addr && typeof addr === "object");
+    try {
+      const loginRes = await fetch(`http://127.0.0.1:${addr.port}/v1/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ identifier: "viewer", password: secretUserPassword }),
+      });
+      const { accessToken } = (await loginRes.json()) as { accessToken: string };
+      const streamRes = await fetch(`http://127.0.0.1:${addr.port}/v1/videos/vid-extless/stream-url`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      assert.equal(streamRes.status, 200);
+      const body = (await streamRes.json()) as { contentType: string | null; sizeBytes: number | null; signedUrl: string };
+      assert.equal(body.contentType, null);
+      assert.equal(body.sizeBytes, null);
+      assert.match(body.signedUrl, /bgmCloud-03/);
+    } finally {
+      await new Promise<void>((resolve, reject) => tmpServer.close((e) => (e ? reject(e) : resolve())));
+    }
   });
 
   it("enforces admin controls, user revocation, explicit offline save, and reward gating", async () => {

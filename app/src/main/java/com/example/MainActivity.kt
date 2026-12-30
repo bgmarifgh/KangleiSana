@@ -15,11 +15,15 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels {
         val app = application as KangleiSanaApplication
-        MainViewModel.Factory(app.container.repository, app.container.unityAdsManager)
+        MainViewModel.Factory(
+            repository = app.container.repository,
+            adsManager = app.container.unityAdsManager,
+            playbackStateStore = app.container.playbackStateStore
+        )
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        // Protect all KangleiSana screens from standard screenshots and screen recording.
+        // Protect all KangleiSana screens from standard screenshots, recording, and Recent Apps preview.
         SecureFlagController.enable(this)
 
         super.onCreate(savedInstanceState)
@@ -35,6 +39,28 @@ class MainActivity : ComponentActivity() {
                 container = app.container,
                 flagSecureActive = SecureFlagController.isActive(this)
             )
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        SecureFlagController.enable(this)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        val app = application as KangleiSanaApplication
+        if (!isChangingConfigurations && !app.container.unityAdsManager.isShowingAd.value) {
+            viewModel.persistPlaybackStateNow()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        val app = application as KangleiSanaApplication
+        // Do not lock when rotating the screen for landscape video or when Unity's in-app ad Activity is showing.
+        if (!isChangingConfigurations && !app.container.unityAdsManager.isShowingAd.value) {
+            viewModel.lockForReauthentication(reason = null)
         }
     }
 }

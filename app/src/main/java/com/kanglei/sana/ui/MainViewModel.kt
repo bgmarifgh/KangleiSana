@@ -7,6 +7,8 @@ import com.kanglei.sana.ads.AdRewardOutcome
 import com.kanglei.sana.ads.UnityAdsManager
 import com.kanglei.sana.core.config.BackendConfig
 import com.kanglei.sana.core.config.ConfigReadiness
+import com.kanglei.sana.core.security.SavedPlaybackState
+import com.kanglei.sana.core.security.SecurePlaybackStateStore
 import com.kanglei.sana.core.security.StoredSession
 import com.kanglei.sana.data.local.BackendControlsEntity
 import com.kanglei.sana.data.local.CachedVideoEntity
@@ -17,11 +19,16 @@ import com.kanglei.sana.data.remote.AdminUserDto
 import com.kanglei.sana.data.remote.BackendControlsDto
 import com.kanglei.sana.data.repository.KangleiSanaRepository
 import com.kanglei.sana.data.repository.RepoResult
+import com.kanglei.sana.data.repository.StreamUrlTicket
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -44,7 +51,16 @@ data class ActivePlayback(
     val isOfflineEncrypted: Boolean,
     val width: Int,
     val height: Int,
-    val durationMs: Long
+    val durationMs: Long,
+    val initialPositionMs: Long = 0L,
+    val initialPlayWhenReady: Boolean = true
+)
+
+data class PlaybackRestoreTarget(
+    val videoId: String,
+    val positionMs: Long,
+    val wasPlaying: Boolean,
+    val token: Long = System.nanoTime()
 )
 
 data class MainUiState(
@@ -56,15 +72,18 @@ data class MainUiState(
     val statusBanner: String? = null,
     val searchQuery: String = "",
     val selectedBucket: String? = null,
+    val catalogScrollIndex: Int = 0,
+    val catalogScrollOffsetPx: Int = 0,
     val shuffleMode: Boolean = false,
     val currentRoute: AppRoute = AppRoute.HOME,
     val routeStack: List<AppRoute> = listOf(AppRoute.HOME),
     val feedStartIndex: Int = 0,
+    val pendingFeedRestore: PlaybackRestoreTarget? = null,
     val savingProgress: Map<String, Float> = emptyMap(),
     val rewardToken: String? = null,
     val rewardStatus: String? = null,
     val activePlayer: ActivePlayback? = null,
-    val streamUrlCache: Map<String, String> = emptyMap(),
+    val streamUrlCache: Map<String, StreamUrlTicket> = emptyMap(),
     val adminOverview: AdminOverviewResponse? = null,
     val adminUsers: List<AdminUserDto> = emptyList(),
     val adminLoading: Boolean = false,
@@ -73,11 +92,34 @@ data class MainUiState(
 
 class MainViewModel(
     val repository: KangleiSanaRepository,
-    val adsManager: UnityAdsManager
+    val adsManager: UnityAdsManager,
+    private val playbackStateStore: SecurePlaybackStateStore? = null
 ) : ViewModel() {
+
+    // Dedicated non-cancellable scope so state flushes during onPause/onStop finish cleanly
+    private val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    // In-memory live snapshot of the currently active video (updated every second + on pause/play/seek)
+    @Volatile
+    private var liveVideoId: String? = null
+    @Volatile
+    private var liveVideoTitle: String? = null
+    @Volatile
+    private var liveStorageProject: String? = null
+    @Volatile
+    private var liveIsOfflineEncrypted: Boolean = false
+    @Volatile
+    private var livePositionMs: Long = 0L
+    @Volatile
+    private var liveWasPlaying: Boolean = false
+    @Volatile
+    private var lastPeriodicPersistMs: Long = 0L
+
+    // Cached snapshot read from encrypted storage on launch/lock, applied ONLY after auth succeeds
+    private var cachedRestoreState: SavedPlaybackState? = null
 
     val controls: StateFlow<BackendControlsEntity> = repository.observeControls()
         .stateIn(
@@ -115,31 +157,25 @@ class MainViewModel(
         bootstrap()
     }
 
+    /**
+     * Mandatory re-auth on every fresh launch / process restart:
+     * NEVER auto-restores an authenticated session onto the screen.
+     * Preloads only the encrypted playback snapshot for post-login restoration.
+     */
     private fun bootstrap() {
         viewModelScope.launch {
             repository.purgeExpiredOfflineVideos()
-            val stored = repository.getSavedSession()
-            if (stored != null) {
-                _uiState.update { it.copy(session = stored, bootChecked = true) }
-                if (repository.isBackendConfigured) {
-                    when (val check = repository.validateSession()) {
-                        is RepoResult.Success -> {
-                            _uiState.update { it.copy(session = check.data) }
-                            refreshCatalog()
-                        }
-                        is RepoResult.Failure -> {
-                            if (check.requiresReauth) {
-                                _uiState.update {
-                                    it.copy(session = null, authError = check.message)
-                                }
-                            } else {
-                                _uiState.update { it.copy(statusBanner = check.message) }
-                            }
-                        }
-                    }
-                }
-            } else {
-                _uiState.update { it.copy(bootChecked = true) }
+            val existingSession = repository.getSavedSession()
+            if (existingSession != null && existingSession.isExpired) {
+                repository.logout()
+            }
+            cachedRestoreState = playbackStateStore?.read()
+            _uiState.update {
+                it.copy(
+                    session = null,
+                    bootChecked = true,
+                    configReadiness = BackendConfig.readiness()
+                )
             }
         }
     }
@@ -148,18 +184,7 @@ class MainViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(authLoading = true, authError = null) }
             when (val result = repository.login(identifier, password)) {
-                is RepoResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            session = result.data,
-                            authLoading = false,
-                            authError = null,
-                            currentRoute = AppRoute.HOME,
-                            routeStack = listOf(AppRoute.HOME)
-                        )
-                    }
-                    refreshCatalog()
-                }
+                is RepoResult.Success -> onAuthenticated(result.data)
                 is RepoResult.Failure -> {
                     _uiState.update { it.copy(authLoading = false, authError = result.message) }
                 }
@@ -171,18 +196,7 @@ class MainViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(authLoading = true, authError = null) }
             when (val result = repository.loginWithSecretCode(code)) {
-                is RepoResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            session = result.data,
-                            authLoading = false,
-                            authError = null,
-                            currentRoute = AppRoute.HOME,
-                            routeStack = listOf(AppRoute.HOME)
-                        )
-                    }
-                    refreshCatalog()
-                }
+                is RepoResult.Success -> onAuthenticated(result.data)
                 is RepoResult.Failure -> {
                     _uiState.update { it.copy(authLoading = false, authError = result.message) }
                 }
@@ -190,8 +204,314 @@ class MainViewModel(
         }
     }
 
+    /**
+     * Called strictly AFTER backend authentication succeeds.
+     * Restores saved navigation, catalogue filters/scroll, and video playback state.
+     */
+    private suspend fun onAuthenticated(session: StoredSession) {
+        val saved = cachedRestoreState ?: playbackStateStore?.read()
+        cachedRestoreState = null
+
+        if (saved == null) {
+            _uiState.update {
+                it.copy(
+                    session = session,
+                    authLoading = false,
+                    authError = null,
+                    currentRoute = AppRoute.HOME,
+                    routeStack = listOf(AppRoute.HOME)
+                )
+            }
+            refreshCatalog()
+            return
+        }
+
+        val validRouteNames = AppRoute.entries.map { it.name }.toSet()
+        val parsedRoute = saved.previousRoute
+            .takeIf { it in validRouteNames }
+            ?.let { AppRoute.valueOf(it) }
+            ?: AppRoute.HOME
+        val safeRoute = if (parsedRoute == AppRoute.ADMIN && !session.isAdmin) AppRoute.HOME else parsedRoute
+
+        val parsedStack = saved.routeStack
+            .filter { it in validRouteNames }
+            .map { AppRoute.valueOf(it) }
+            .filter { it != AppRoute.ADMIN || session.isAdmin }
+            .ifEmpty { listOf(AppRoute.HOME) }
+
+        val targetVideoId = saved.videoId
+
+        // Apply base navigation & catalogue filters first while keeping user locked out of stale video player
+        _uiState.update {
+            it.copy(
+                session = session,
+                authLoading = false,
+                authError = null,
+                selectedBucket = saved.catalogBucket,
+                searchQuery = saved.catalogSearchQuery,
+                catalogScrollIndex = saved.catalogScrollIndex,
+                catalogScrollOffsetPx = saved.catalogScrollOffsetPx,
+                shuffleMode = saved.shuffleMode,
+                feedStartIndex = saved.feedStartIndex,
+                currentRoute = if (targetVideoId != null && saved.isOfflineEncrypted) {
+                    AppRoute.SAVED
+                } else if (targetVideoId != null && safeRoute == AppRoute.FEED) {
+                    AppRoute.HOME
+                } else {
+                    safeRoute
+                },
+                routeStack = if (targetVideoId != null && safeRoute == AppRoute.FEED) {
+                    parsedStack.filterNot { r -> r == AppRoute.FEED }.ifEmpty { listOf(AppRoute.HOME) }
+                } else {
+                    parsedStack
+                },
+                pendingFeedRestore = null,
+                activePlayer = null
+            )
+        }
+
+        // Case 1: Restore offline encrypted video directly into OverlayPlayerScreen
+        if (targetVideoId != null && saved.isOfflineEncrypted) {
+            val savedEntry = repository.getSavedVideoById(targetVideoId)
+            if (savedEntry != null && !savedEntry.isExpired) {
+                seedLivePlaybackSnapshot(
+                    videoId = savedEntry.videoId,
+                    title = savedEntry.title,
+                    storageProject = savedEntry.storageProject,
+                    isOfflineEncrypted = true,
+                    positionMs = saved.positionMs,
+                    wasPlaying = saved.wasPlaying
+                )
+                _uiState.update {
+                    it.copy(
+                        activePlayer = ActivePlayback(
+                            videoId = savedEntry.videoId,
+                            title = savedEntry.title,
+                            storageProject = savedEntry.storageProject,
+                            sourceUri = "ksvault://${savedEntry.videoId}",
+                            isOfflineEncrypted = true,
+                            width = savedEntry.width,
+                            height = savedEntry.height,
+                            durationMs = savedEntry.durationMs,
+                            initialPositionMs = saved.positionMs,
+                            initialPlayWhenReady = saved.wasPlaying
+                        )
+                    )
+                }
+            } else {
+                clearLivePlaybackVideo()
+                persistPlaybackStateNow()
+                _uiState.update {
+                    it.copy(statusBanner = "Previously watched offline video is no longer available.")
+                }
+            }
+            refreshCatalog()
+            return
+        }
+
+        // Refresh catalogue before restoring streaming video so deleted/unavailable items are caught cleanly
+        refreshCatalogSuspend()
+
+        // Case 2: Restore streaming video inside FeedScreen matched by videoId (not stale index)
+        if (targetVideoId != null && safeRoute == AppRoute.FEED) {
+            val currentList = repository.observeCatalog(
+                bucket = _uiState.value.selectedBucket,
+                query = _uiState.value.searchQuery
+            ).first().filter { it.available }
+
+            val matchedIdx = currentList.indexOfFirst { it.id == targetVideoId }
+            val fallbackList = if (matchedIdx >= 0) {
+                currentList
+            } else {
+                repository.observeCatalog(bucket = null, query = "").first().filter { it.available }
+            }
+            val finalIdx = if (matchedIdx >= 0) matchedIdx else fallbackList.indexOfFirst { it.id == targetVideoId }
+
+            if (finalIdx >= 0) {
+                val video = if (matchedIdx >= 0) currentList[matchedIdx] else fallbackList[finalIdx]
+                if (matchedIdx < 0) {
+                    _uiState.update { it.copy(selectedBucket = null, searchQuery = "") }
+                }
+                seedLivePlaybackSnapshot(
+                    videoId = video.id,
+                    title = video.title,
+                    storageProject = video.storageProject,
+                    isOfflineEncrypted = false,
+                    positionMs = saved.positionMs,
+                    wasPlaying = saved.wasPlaying
+                )
+                _uiState.update {
+                    it.copy(
+                        feedStartIndex = finalIdx,
+                        currentRoute = AppRoute.FEED,
+                        routeStack = it.routeStack.filterNot { r -> r == AppRoute.FEED } + AppRoute.FEED,
+                        pendingFeedRestore = PlaybackRestoreTarget(
+                            videoId = video.id,
+                            positionMs = saved.positionMs,
+                            wasPlaying = saved.wasPlaying
+                        )
+                    )
+                }
+            } else {
+                clearLivePlaybackVideo()
+                persistPlaybackStateNow()
+                _uiState.update {
+                    it.copy(
+                        currentRoute = AppRoute.HOME,
+                        routeStack = listOf(AppRoute.HOME),
+                        statusBanner = "Previously watched video is unavailable."
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Immediately locks the app to AuthScreen (called on onStop / background / Home / Recent Apps).
+     * Persists playback & navigation state securely first, preserves watched history and saved videos,
+     * and drops in-memory session & active players so zero authenticated frames or audio remain.
+     */
+    fun lockForReauthentication(reason: String? = null) {
+        val hadSession = _uiState.value.session != null
+        val snapshot = buildPlaybackSnapshot()
+        if (hadSession) {
+            cachedRestoreState = snapshot
+            persistSnapshotAsync(snapshot)
+        }
+        // Always drop UI session & active player immediately so return frame is AuthScreen
+        _uiState.update {
+            it.copy(
+                session = null,
+                authLoading = false,
+                authError = reason ?: it.authError,
+                activePlayer = null,
+                streamUrlCache = emptyMap(),
+                rewardToken = null,
+                pendingFeedRestore = null
+            )
+        }
+        if (hadSession) {
+            persistenceScope.launch {
+                // Clear stored bearer token on lock so re-entry requires real backend auth again,
+                // unless the user already completed a fresh login while locking.
+                // (Never clears watched history, saved videos, or SavedPlaybackState!)
+                if (_uiState.value.session == null) {
+                    repository.logout()
+                }
+            }
+        }
+    }
+
+    fun updateLivePlaybackSnapshot(
+        videoId: String,
+        title: String,
+        storageProject: String,
+        isOfflineEncrypted: Boolean,
+        positionMs: Long,
+        wasPlaying: Boolean,
+        forcePersist: Boolean = false
+    ) {
+        val stateChanged = liveVideoId != videoId || liveWasPlaying != wasPlaying
+        liveVideoId = videoId
+        liveVideoTitle = title
+        liveStorageProject = storageProject
+        liveIsOfflineEncrypted = isOfflineEncrypted
+        livePositionMs = positionMs.coerceAtLeast(0L)
+        liveWasPlaying = wasPlaying
+
+        val now = System.currentTimeMillis()
+        if (forcePersist || stateChanged || now - lastPeriodicPersistMs >= 2_000L) {
+            lastPeriodicPersistMs = now
+            persistPlaybackStateNow()
+        }
+    }
+
+    fun consumePendingFeedRestore(token: Long) {
+        _uiState.update { state ->
+            if (state.pendingFeedRestore?.token == token) {
+                state.copy(pendingFeedRestore = null)
+            } else {
+                state
+            }
+        }
+    }
+
+    fun persistPlaybackStateNow() {
+        if (_uiState.value.session == null) return
+        val snapshot = buildPlaybackSnapshot()
+        cachedRestoreState = snapshot
+        persistSnapshotAsync(snapshot)
+    }
+
+    private fun buildPlaybackSnapshot(): SavedPlaybackState {
+        val state = _uiState.value
+        val onVideoScreen = state.activePlayer != null || state.currentRoute == AppRoute.FEED
+        return SavedPlaybackState(
+            videoId = if (onVideoScreen) liveVideoId else null,
+            videoTitle = if (onVideoScreen) liveVideoTitle else null,
+            storageProject = if (onVideoScreen) liveStorageProject else null,
+            isOfflineEncrypted = if (onVideoScreen) liveIsOfflineEncrypted else false,
+            positionMs = if (onVideoScreen) livePositionMs else 0L,
+            wasPlaying = if (onVideoScreen) liveWasPlaying else false,
+            previousRoute = state.currentRoute.name,
+            routeStack = state.routeStack.map { it.name },
+            feedStartIndex = state.feedStartIndex,
+            catalogBucket = state.selectedBucket,
+            catalogSearchQuery = state.searchQuery,
+            catalogScrollIndex = state.catalogScrollIndex,
+            catalogScrollOffsetPx = state.catalogScrollOffsetPx,
+            shuffleMode = state.shuffleMode,
+            savedAtEpochMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun persistSnapshotAsync(snapshot: SavedPlaybackState) {
+        val store = playbackStateStore ?: return
+        persistenceScope.launch {
+            runCatching { store.save(snapshot) }
+        }
+    }
+
+    private fun seedLivePlaybackSnapshot(
+        videoId: String,
+        title: String,
+        storageProject: String,
+        isOfflineEncrypted: Boolean,
+        positionMs: Long,
+        wasPlaying: Boolean
+    ) {
+        liveVideoId = videoId
+        liveVideoTitle = title
+        liveStorageProject = storageProject
+        liveIsOfflineEncrypted = isOfflineEncrypted
+        livePositionMs = positionMs.coerceAtLeast(0L)
+        liveWasPlaying = wasPlaying
+    }
+
+    private fun clearLivePlaybackVideo() {
+        liveVideoId = null
+        liveVideoTitle = null
+        liveStorageProject = null
+        liveIsOfflineEncrypted = false
+        livePositionMs = 0L
+        liveWasPlaying = false
+    }
+
+    fun updateCatalogScrollPosition(index: Int, offsetPx: Int) {
+        _uiState.update {
+            if (it.catalogScrollIndex == index && it.catalogScrollOffsetPx == offsetPx) it
+            else it.copy(
+                catalogScrollIndex = index.coerceAtLeast(0),
+                catalogScrollOffsetPx = offsetPx.coerceAtLeast(0)
+            )
+        }
+    }
+
     fun signOut() {
         viewModelScope.launch {
+            clearLivePlaybackVideo()
+            cachedRestoreState = null
+            playbackStateStore?.clear()
             repository.logout()
             _uiState.update {
                 MainUiState(
@@ -203,6 +523,9 @@ class MainViewModel(
     }
 
     fun navigateTo(route: AppRoute) {
+        if (route != AppRoute.FEED) {
+            clearLivePlaybackVideo()
+        }
         _uiState.update { state ->
             if (state.currentRoute == route) state
             else state.copy(
@@ -210,6 +533,7 @@ class MainViewModel(
                 routeStack = state.routeStack.filterNot { it == route } + route
             )
         }
+        persistPlaybackStateNow()
         if (route == AppRoute.ADMIN && _uiState.value.session?.isAdmin == true) {
             refreshAdminData()
         }
@@ -218,27 +542,42 @@ class MainViewModel(
     fun navigateBack(): Boolean {
         val state = _uiState.value
         if (state.activePlayer != null) {
+            clearLivePlaybackVideo()
             _uiState.update { it.copy(activePlayer = null) }
+            persistPlaybackStateNow()
             return true
         }
         if (state.routeStack.size > 1) {
             val popped = state.routeStack.dropLast(1)
-            _uiState.update { it.copy(currentRoute = popped.last(), routeStack = popped) }
+            if (state.currentRoute == AppRoute.FEED) {
+                clearLivePlaybackVideo()
+            }
+            _uiState.update {
+                it.copy(
+                    currentRoute = popped.last(),
+                    routeStack = popped,
+                    pendingFeedRestore = null
+                )
+            }
+            persistPlaybackStateNow()
             return true
         }
         return false
     }
 
     fun setSearchQuery(query: String) {
-        _uiState.update { it.copy(searchQuery = query) }
+        _uiState.update { it.copy(searchQuery = query, catalogScrollIndex = 0, catalogScrollOffsetPx = 0) }
+        persistPlaybackStateNow()
     }
 
     fun setBucketFilter(bucket: String?) {
-        _uiState.update { it.copy(selectedBucket = bucket) }
+        _uiState.update { it.copy(selectedBucket = bucket, catalogScrollIndex = 0, catalogScrollOffsetPx = 0) }
+        persistPlaybackStateNow()
     }
 
     fun toggleShuffle() {
         _uiState.update { it.copy(shuffleMode = !it.shuffleMode) }
+        persistPlaybackStateNow()
     }
 
     fun openFeedAt(index: Int) {
@@ -246,48 +585,59 @@ class MainViewModel(
             it.copy(
                 feedStartIndex = index.coerceAtLeast(0),
                 currentRoute = AppRoute.FEED,
-                routeStack = it.routeStack.filterNot { r -> r == AppRoute.FEED } + AppRoute.FEED
+                routeStack = it.routeStack.filterNot { r -> r == AppRoute.FEED } + AppRoute.FEED,
+                pendingFeedRestore = null
             )
         }
+        persistPlaybackStateNow()
     }
 
     fun refreshCatalog() {
         viewModelScope.launch {
-            _uiState.update { it.copy(catalogLoading = true, statusBanner = null) }
-            when (val res = repository.refreshCatalog(
-                query = _uiState.value.searchQuery,
-                bucket = _uiState.value.selectedBucket
-            )) {
-                is RepoResult.Success -> {
-                    _uiState.update { it.copy(catalogLoading = false, statusBanner = null) }
-                }
-                is RepoResult.Failure -> {
+            refreshCatalogSuspend()
+        }
+    }
+
+    private suspend fun refreshCatalogSuspend() {
+        _uiState.update { it.copy(catalogLoading = true, statusBanner = null) }
+        when (val res = repository.refreshCatalog(
+            query = _uiState.value.searchQuery,
+            bucket = _uiState.value.selectedBucket
+        )) {
+            is RepoResult.Success -> {
+                _uiState.update { it.copy(catalogLoading = false, statusBanner = null) }
+            }
+            is RepoResult.Failure -> {
+                if (res.requiresReauth) {
+                    lockForReauthentication(reason = res.message)
+                } else {
                     _uiState.update {
-                        it.copy(
-                            catalogLoading = false,
-                            statusBanner = res.message,
-                            session = if (res.requiresReauth) null else it.session
-                        )
+                        it.copy(catalogLoading = false, statusBanner = res.message)
                     }
                 }
             }
         }
     }
 
-    suspend fun resolveStreamUrl(videoId: String): String? {
-        val cached = _uiState.value.streamUrlCache[videoId]
-        if (!cached.isNullOrBlank()) return cached
-        return when (val res = repository.requestStreamUrl(videoId)) {
+    /**
+     * Resolves a fresh or non-expired presigned stream ticket (url + optional MIME type hint).
+     * Never reuses an expired presigned URL; pass forceRefresh = true after playback errors/retry.
+     */
+    suspend fun resolveStreamTicket(videoId: String, forceRefresh: Boolean = false): StreamUrlTicket? {
+        if (!forceRefresh) {
+            val cached = _uiState.value.streamUrlCache[videoId]
+            if (cached != null && cached.isUsable()) return cached
+        }
+        return when (val res = repository.requestStreamTicket(videoId)) {
             is RepoResult.Success -> {
                 _uiState.update { it.copy(streamUrlCache = it.streamUrlCache + (videoId to res.data)) }
                 res.data
             }
             is RepoResult.Failure -> {
-                _uiState.update {
-                    it.copy(
-                        statusBanner = res.message,
-                        session = if (res.requiresReauth) null else it.session
-                    )
+                if (res.requiresReauth) {
+                    lockForReauthentication(reason = res.message)
+                } else {
+                    _uiState.update { it.copy(statusBanner = res.message) }
                 }
                 null
             }
@@ -327,11 +677,15 @@ class MainViewModel(
                     }
                 }
                 is RepoResult.Failure -> {
-                    _uiState.update {
-                        it.copy(
-                            savingProgress = it.savingProgress - video.id,
-                            statusBanner = result.message
-                        )
+                    if (result.requiresReauth) {
+                        lockForReauthentication(reason = result.message)
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                savingProgress = it.savingProgress - video.id,
+                                statusBanner = result.message
+                            )
+                        }
                     }
                 }
             }
@@ -353,6 +707,14 @@ class MainViewModel(
             }
             return
         }
+        seedLivePlaybackSnapshot(
+            videoId = entry.videoId,
+            title = entry.title,
+            storageProject = entry.storageProject,
+            isOfflineEncrypted = true,
+            positionMs = 0L,
+            wasPlaying = true
+        )
         _uiState.update {
             it.copy(
                 activePlayer = ActivePlayback(
@@ -363,14 +725,19 @@ class MainViewModel(
                     isOfflineEncrypted = true,
                     width = entry.width,
                     height = entry.height,
-                    durationMs = entry.durationMs
+                    durationMs = entry.durationMs,
+                    initialPositionMs = 0L,
+                    initialPlayWhenReady = true
                 )
             )
         }
+        persistPlaybackStateNow()
     }
 
     fun closeOverlayPlayer() {
+        clearLivePlaybackVideo()
         _uiState.update { it.copy(activePlayer = null) }
+        persistPlaybackStateNow()
     }
 
     fun clearHistory() {
@@ -394,7 +761,11 @@ class MainViewModel(
                             }
                         }
                         is RepoResult.Failure -> {
-                            _uiState.update { it.copy(rewardStatus = res.message) }
+                            if (res.requiresReauth) {
+                                lockForReauthentication(reason = res.message)
+                            } else {
+                                _uiState.update { it.copy(rewardStatus = res.message) }
+                            }
                         }
                     }
                 }
@@ -410,6 +781,12 @@ class MainViewModel(
             _uiState.update { it.copy(adminLoading = true) }
             val overview = repository.fetchAdminOverview()
             val users = repository.fetchAdminUsers()
+            val reauthErr = (overview as? RepoResult.Failure)?.takeIf { it.requiresReauth }?.message
+                ?: (users as? RepoResult.Failure)?.takeIf { it.requiresReauth }?.message
+            if (reauthErr != null) {
+                lockForReauthentication(reason = reauthErr)
+                return@launch
+            }
             _uiState.update { state ->
                 state.copy(
                     adminLoading = false,
@@ -430,7 +807,8 @@ class MainViewModel(
                     refreshAdminData()
                 }
                 is RepoResult.Failure -> {
-                    _uiState.update { it.copy(statusBanner = res.message) }
+                    if (res.requiresReauth) lockForReauthentication(res.message)
+                    else _uiState.update { it.copy(statusBanner = res.message) }
                 }
             }
         }
@@ -440,7 +818,10 @@ class MainViewModel(
         viewModelScope.launch {
             when (val res = repository.setVideoVisibility(videoId, visible)) {
                 is RepoResult.Success -> _uiState.update { it.copy(statusBanner = "Visibility updated.") }
-                is RepoResult.Failure -> _uiState.update { it.copy(statusBanner = res.message) }
+                is RepoResult.Failure -> {
+                    if (res.requiresReauth) lockForReauthentication(res.message)
+                    else _uiState.update { it.copy(statusBanner = res.message) }
+                }
             }
         }
     }
@@ -449,7 +830,10 @@ class MainViewModel(
         viewModelScope.launch {
             when (val res = repository.setUserActive(userId, isActive)) {
                 is RepoResult.Success -> refreshAdminData()
-                is RepoResult.Failure -> _uiState.update { it.copy(statusBanner = res.message) }
+                is RepoResult.Failure -> {
+                    if (res.requiresReauth) lockForReauthentication(res.message)
+                    else _uiState.update { it.copy(statusBanner = res.message) }
+                }
             }
         }
     }
@@ -458,7 +842,10 @@ class MainViewModel(
         viewModelScope.launch {
             when (val res = repository.revokeSession(sessionId)) {
                 is RepoResult.Success -> refreshAdminData()
-                is RepoResult.Failure -> _uiState.update { it.copy(statusBanner = res.message) }
+                is RepoResult.Failure -> {
+                    if (res.requiresReauth) lockForReauthentication(res.message)
+                    else _uiState.update { it.copy(statusBanner = res.message) }
+                }
             }
         }
     }
@@ -469,11 +856,12 @@ class MainViewModel(
 
     class Factory(
         private val repository: KangleiSanaRepository,
-        private val adsManager: UnityAdsManager
+        private val adsManager: UnityAdsManager,
+        private val playbackStateStore: SecurePlaybackStateStore? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return MainViewModel(repository, adsManager) as T
+            return MainViewModel(repository, adsManager, playbackStateStore) as T
         }
     }
 }

@@ -165,7 +165,7 @@ jobs:
             echo "UNITY_GAME_ID=${{ secrets.UNITY_GAME_ID || 'UNCONFIGURED' }}"
             echo "UNITY_BANNER_AD_UNIT_ID=${{ secrets.UNITY_BANNER_AD_UNIT_ID || 'UNCONFIGURED' }}"
             echo "UNITY_REWARDED_AD_UNIT_ID=${{ secrets.UNITY_REWARDED_AD_UNIT_ID || 'UNCONFIGURED' }}"
-            echo "UNITY_TEST_MODE=${{ vars.UNITY_TEST_MODE || 'true' }}"
+            echo "UNITY_TEST_MODE=${{ vars.UNITY_TEST_MODE || 'false' }}"
           } > .env
 
       - name: Grant execute permission for gradlew

@@ -72,6 +72,7 @@ fun KangleiSanaApp(
         val watchedHistory by viewModel.watchedHistory.collectAsStateWithLifecycle()
         val savedVideos by viewModel.savedVideos.collectAsStateWithLifecycle()
         val unityStatus by container.unityAdsManager.statusMessage.collectAsStateWithLifecycle()
+        val unityDiagnostics by container.unityAdsManager.diagnostics.collectAsStateWithLifecycle()
 
         if (!state.bootChecked) {
             Box(
@@ -102,9 +103,10 @@ fun KangleiSanaApp(
         if (activeOverlay != null) {
             OverlayPlayerScreen(
                 playback = activeOverlay,
-                okHttpClient = container.okHttpClient,
+                mediaOkHttpClient = container.mediaOkHttpClient,
                 cryptoManager = container.cryptoManager,
                 descriptorProvider = { id -> viewModel.repository.getEncryptedDescriptorBlocking(id) },
+                onPlaybackSnapshot = viewModel::updateLivePlaybackSnapshot,
                 onClose = viewModel::closeOverlayPlayer
             )
             return@KangleiSanaTheme
@@ -122,10 +124,13 @@ fun KangleiSanaApp(
                 savingProgress = state.savingProgress,
                 shuffleMode = state.shuffleMode,
                 controls = controls,
-                okHttpClient = container.okHttpClient,
+                mediaOkHttpClient = container.mediaOkHttpClient,
                 cryptoManager = container.cryptoManager,
                 descriptorProvider = { id -> viewModel.repository.getEncryptedDescriptorBlocking(id) },
-                resolveStreamUrl = viewModel::resolveStreamUrl,
+                resolveStreamTicket = viewModel::resolveStreamTicket,
+                restoreTarget = state.pendingFeedRestore,
+                onRestoreConsumed = viewModel::consumePendingFeedRestore,
+                onPlaybackSnapshot = viewModel::updateLivePlaybackSnapshot,
                 onMarkWatched = viewModel::markWatched,
                 onSaveVideo = viewModel::saveVideoExplicitly,
                 onToggleShuffle = viewModel::toggleShuffle,
@@ -163,15 +168,19 @@ fun KangleiSanaApp(
                         savedIds = savedIds,
                         savingProgress = state.savingProgress,
                         controls = controls,
+                        adsManager = container.unityAdsManager,
                         searchQuery = state.searchQuery,
                         selectedBucket = state.selectedBucket,
                         shuffleMode = state.shuffleMode,
+                        initialScrollIndex = state.catalogScrollIndex,
+                        initialScrollOffsetPx = state.catalogScrollOffsetPx,
                         loading = state.catalogLoading,
                         statusBanner = state.statusBanner,
                         backendConfigured = viewModel.repository.isBackendConfigured,
                         onSearchChange = viewModel::setSearchQuery,
                         onBucketChange = viewModel::setBucketFilter,
                         onToggleShuffle = viewModel::toggleShuffle,
+                        onScrollPositionChanged = viewModel::updateCatalogScrollPosition,
                         onRefresh = viewModel::refreshCatalog,
                         onOpenFeedAt = viewModel::openFeedAt,
                         onSaveVideo = viewModel::saveVideoExplicitly,
@@ -214,6 +223,7 @@ fun KangleiSanaApp(
                         flagSecureActive = flagSecureActive,
                         readiness = state.configReadiness,
                         unityStatus = unityStatus,
+                        unityDiagnostics = unityDiagnostics,
                         onSignOut = viewModel::signOut
                     )
                     AppRoute.FEED -> Unit

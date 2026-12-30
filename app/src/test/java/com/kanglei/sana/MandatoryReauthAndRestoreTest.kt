@@ -1,0 +1,521 @@
+package com.kanglei.sana
+
+import android.content.Context
+import android.os.Looper
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.kanglei.sana.ads.UnityAdsManager
+import com.kanglei.sana.core.security.EncryptedMediaStorage
+import com.kanglei.sana.core.security.KeystoreCryptoManager
+import com.kanglei.sana.core.security.SavedPlaybackState
+import com.kanglei.sana.core.security.SecurePlaybackStateStore
+import com.kanglei.sana.core.security.SessionTokenStore
+import com.kanglei.sana.core.security.StoredSession
+import com.kanglei.sana.core.security.WrappedKey
+import com.kanglei.sana.data.local.KangleiSanaDatabase
+import com.kanglei.sana.data.local.SavedVideoEntity
+import com.kanglei.sana.data.remote.AdminOverviewResponse
+import com.kanglei.sana.data.remote.AdminUserDto
+import com.kanglei.sana.data.remote.AuthResponse
+import com.kanglei.sana.data.remote.BackendControlsDto
+import com.kanglei.sana.data.remote.BgmCloudApiService
+import com.kanglei.sana.data.remote.CatalogResponse
+import com.kanglei.sana.data.remote.LoginRequest
+import com.kanglei.sana.data.remote.OfflineAuthorizeRequest
+import com.kanglei.sana.data.remote.OfflineAuthorizeResponse
+import com.kanglei.sana.data.remote.RefreshRequest
+import com.kanglei.sana.data.remote.RewardVerifyRequest
+import com.kanglei.sana.data.remote.RewardVerifyResponse
+import com.kanglei.sana.data.remote.SecretCodeRequest
+import com.kanglei.sana.data.remote.SessionStatusResponse
+import com.kanglei.sana.data.remote.StreamUrlResponse
+import com.kanglei.sana.data.remote.UserStatusUpdateRequest
+import com.kanglei.sana.data.remote.VideoItemDto
+import com.kanglei.sana.data.remote.VisibilityUpdateRequest
+import com.kanglei.sana.data.remote.WatchedEntryDto
+import com.kanglei.sana.data.remote.WatchedUpdateRequest
+import com.kanglei.sana.data.repository.KangleiSanaRepository
+import com.kanglei.sana.ui.AppRoute
+import com.kanglei.sana.ui.MainViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import retrofit2.HttpException
+import retrofit2.Response
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class MandatoryReauthAndRestoreTest {
+
+    private val testDispatcher = UnconfinedTestDispatcher()
+    private lateinit var context: Context
+    private lateinit var db: KangleiSanaDatabase
+    private lateinit var crypto: JceTestCryptoManager
+    private lateinit var sessionStore: SessionTokenStore
+    private lateinit var playbackStore: SecurePlaybackStateStore
+    private lateinit var encryptedStorage: EncryptedMediaStorage
+    private lateinit var adsManager: UnityAdsManager
+    private lateinit var fakeApi: FakeBgmCloudApi
+    private lateinit var repo: KangleiSanaRepository
+
+    private class JceTestCryptoManager : KeystoreCryptoManager("test_reauth_alias") {
+        private val masterKey = SecretKeySpec(ByteArray(32) { (it + 31).toByte() }, "AES")
+
+        override fun wrapKey(rawDek: ByteArray, associatedData: ByteArray?): WrappedKey {
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, masterKey)
+            if (associatedData != null) cipher.updateAAD(associatedData)
+            val encrypted = cipher.doFinal(rawDek)
+            return WrappedKey(
+                Base64.getEncoder().encodeToString(encrypted),
+                Base64.getEncoder().encodeToString(cipher.iv)
+            )
+        }
+
+        override fun unwrapKey(wrapped: WrappedKey, associatedData: ByteArray?): ByteArray {
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            val iv = Base64.getDecoder().decode(wrapped.ivBase64)
+            val ct = Base64.getDecoder().decode(wrapped.ciphertextBase64)
+            cipher.init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+            if (associatedData != null) cipher.updateAAD(associatedData)
+            return cipher.doFinal(ct)
+        }
+    }
+
+    private class FakeBgmCloudApi : BgmCloudApiService {
+        var failNextStreamWith401 = false
+        var catalogVideos: List<VideoItemDto> = listOf(
+            VideoItemDto(
+                id = "vid-10",
+                title = "Target Archive Video",
+                storageProject = "bgmCloud-02",
+                bucketName = "telegram-archive",
+                objectKey = "archive/10.mp4",
+                durationMs = 600_000L,
+                sizeBytes = 5_000_000L,
+                width = 1080,
+                height = 1920,
+                visible = true,
+                available = true,
+                sha256 = null
+            )
+        )
+
+        private fun okAuth() = AuthResponse(
+            sessionId = "sess-ok",
+            accessToken = "token-ok",
+            refreshToken = "refresh-ok",
+            userId = "user-1",
+            username = "viewer",
+            role = "USER",
+            isActive = true,
+            expiresAtEpochMs = System.currentTimeMillis() + 3_600_000L
+        )
+
+        override suspend fun login(request: LoginRequest): AuthResponse = okAuth()
+        override suspend fun loginWithSecretCode(request: SecretCodeRequest): AuthResponse = okAuth()
+        override suspend fun refreshSession(request: RefreshRequest): AuthResponse = okAuth()
+        override suspend fun logout() = Unit
+
+        override suspend fun getSessionStatus(): SessionStatusResponse = SessionStatusResponse(
+            sessionId = "sess-ok",
+            userId = "user-1",
+            username = "viewer",
+            role = "USER",
+            isActive = true,
+            revoked = false,
+            expiresAtEpochMs = System.currentTimeMillis() + 3_600_000L,
+            controls = defaultControls()
+        )
+
+        override suspend fun getControls(): BackendControlsDto = defaultControls()
+
+        override suspend fun getCatalog(query: String?, bucket: String?, page: Int, pageSize: Int): CatalogResponse {
+            val filtered = catalogVideos.filter { v ->
+                (bucket.isNullOrBlank() || v.storageProject == bucket) &&
+                    (query.isNullOrBlank() || v.title.contains(query, ignoreCase = true))
+            }
+            return CatalogResponse(
+                items = filtered,
+                totalVerified = filtered.count { it.available },
+                totalUnavailable = filtered.count { !it.available },
+                page = page,
+                pageSize = pageSize
+            )
+        }
+
+        override suspend fun requestStreamUrl(videoId: String): StreamUrlResponse {
+            if (failNextStreamWith401) {
+                failNextStreamWith401 = false
+                throw HttpException(
+                    Response.error<StreamUrlResponse>(
+                        401,
+                        "{\"error\":\"expired\"}".toResponseBody("application/json".toMediaType())
+                    )
+                )
+            }
+            return StreamUrlResponse(
+                videoId = videoId,
+                signedUrl = "https://storage.test/bgmCloud-02/telegram-archive/10.mp4?X-Amz-Signature=ok",
+                storageProject = "bgmCloud-02",
+                expiresAtEpochMs = System.currentTimeMillis() + 600_000L,
+                contentType = "video/mp4",
+                sizeBytes = 5_000_000L
+            )
+        }
+
+        override suspend fun recordWatched(videoId: String, request: WatchedUpdateRequest) = Unit
+        override suspend fun getWatchedHistory(): List<WatchedEntryDto> = emptyList()
+        override suspend fun authorizeOfflineSave(videoId: String, request: OfflineAuthorizeRequest): OfflineAuthorizeResponse =
+            throw UnsupportedOperationException()
+        override suspend fun verifyReward(request: RewardVerifyRequest): RewardVerifyResponse =
+            throw UnsupportedOperationException()
+        override suspend fun getAdminOverview(): AdminOverviewResponse = throw UnsupportedOperationException()
+        override suspend fun updateControls(controls: BackendControlsDto): BackendControlsDto = controls
+        override suspend fun updateVideoVisibility(videoId: String, request: VisibilityUpdateRequest): VideoItemDto =
+            throw UnsupportedOperationException()
+        override suspend fun getAdminUsers(): List<AdminUserDto> = emptyList()
+        override suspend fun updateUserStatus(userId: String, request: UserStatusUpdateRequest): AdminUserDto =
+            throw UnsupportedOperationException()
+        override suspend fun revokeSession(sessionId: String) = Unit
+
+        private fun defaultControls() = BackendControlsDto(
+            appAccessEnabled = true,
+            streamingEnabled = true,
+            offlineSaveEnabled = true,
+            offlineSaveExpiryHours = 72,
+            bannerAdsEnabled = true,
+            rewardedAdsEnabled = true,
+            requireRewardForOfflineSave = false
+        )
+    }
+
+    private fun awaitUntil(timeoutMs: Long = 5_000L, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (condition()) return
+            Thread.sleep(10)
+        }
+        assertTrue("Timed out waiting for async state condition after ${timeoutMs}ms", condition())
+    }
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+        context = ApplicationProvider.getApplicationContext()
+        db = Room.inMemoryDatabaseBuilder(context, KangleiSanaDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        crypto = JceTestCryptoManager()
+        sessionStore = SessionTokenStore(context, crypto)
+        playbackStore = SecurePlaybackStateStore(context, crypto)
+        encryptedStorage = EncryptedMediaStorage(context, crypto, OkHttpClient())
+        adsManager = UnityAdsManager(context)
+        fakeApi = FakeBgmCloudApi()
+        repo = KangleiSanaRepository(db, sessionStore, encryptedStorage, fakeApi)
+        runBlocking {
+            sessionStore.clear()
+            playbackStore.clear()
+        }
+    }
+
+    @After
+    fun tearDown() {
+        runBlocking {
+            sessionStore.clear()
+            playbackStore.clear()
+        }
+        db.close()
+        Dispatchers.resetMain()
+    }
+
+    @Test
+    fun savedPlaybackStateRoundTripsJsonWithoutCredentials() {
+        val original = SavedPlaybackState(
+            videoId = "vid-10",
+            videoTitle = "Target Archive Video",
+            storageProject = "bgmCloud-02",
+            isOfflineEncrypted = false,
+            positionMs = 332_000L,
+            wasPlaying = true,
+            previousRoute = "FEED",
+            routeStack = listOf("HOME", "FEED"),
+            feedStartIndex = 0,
+            catalogBucket = "bgmCloud-02",
+            catalogSearchQuery = "Target",
+            catalogScrollIndex = 7,
+            catalogScrollOffsetPx = 42,
+            shuffleMode = true,
+            savedAtEpochMs = 1_700_000_000_000L
+        )
+        val json = SecurePlaybackStateStore.encodeToJson(original)
+        assertFalse(json.contains("token", ignoreCase = true))
+        assertFalse(json.contains("password", ignoreCase = true))
+        assertFalse(json.contains("secret", ignoreCase = true))
+        assertEquals(original, SecurePlaybackStateStore.decodeFromJson(json))
+    }
+
+    @Test
+    fun freshLaunchRequiresLoginEvenWhenStoredTokenExists() = runBlocking {
+        sessionStore.save(
+            StoredSession(
+                sessionId = "saved-sess",
+                accessToken = "saved-token",
+                refreshToken = "saved-refresh",
+                userId = "user-1",
+                username = "viewer",
+                role = "USER",
+                isActive = true,
+                expiresAtEpochMs = System.currentTimeMillis() + 3_600_000L
+            )
+        )
+        val vm = MainViewModel(repo, adsManager, playbackStore)
+        awaitUntil { vm.uiState.value.bootChecked }
+
+        assertTrue(vm.uiState.value.bootChecked)
+        assertNull("App must NEVER auto-login on fresh launch", vm.uiState.value.session)
+        assertNull(vm.uiState.value.activePlayer)
+    }
+
+    @Test
+    fun homeLockAndReauthRestoresExactTimestampAndPlayingFlag() = runBlocking {
+        val vm = MainViewModel(repo, adsManager, playbackStore)
+        awaitUntil { vm.uiState.value.bootChecked }
+
+        vm.loginWithSecretCode("SECRET-CODE")
+        awaitUntil { vm.uiState.value.session != null && !vm.uiState.value.catalogLoading }
+
+        vm.setBucketFilter("bgmCloud-02")
+        vm.setSearchQuery("Target")
+        vm.updateCatalogScrollPosition(index = 4, offsetPx = 128)
+        vm.toggleShuffle()
+        vm.openFeedAt(0)
+        vm.updateLivePlaybackSnapshot(
+            videoId = "vid-10",
+            title = "Target Archive Video",
+            storageProject = "bgmCloud-02",
+            isOfflineEncrypted = false,
+            positionMs = 332_000L, // 05:32
+            wasPlaying = true,
+            forcePersist = true
+        )
+        awaitUntil {
+            runBlocking { playbackStore.read()?.positionMs == 332_000L }
+        }
+
+        // Press Home / switch app -> immediate lock
+        vm.lockForReauthentication(reason = null)
+        assertNull(vm.uiState.value.session)
+        assertNull(vm.uiState.value.activePlayer)
+        assertNull(vm.uiState.value.pendingFeedRestore)
+        assertTrue(vm.uiState.value.streamUrlCache.isEmpty())
+        awaitUntil {
+            runBlocking { sessionStore.read() == null }
+        }
+
+        // Re-authenticate with secret code -> restores exact video, timestamp, playing=true, filters & scroll
+        vm.loginWithSecretCode("SECRET-CODE")
+        awaitUntil {
+            vm.uiState.value.session != null && vm.uiState.value.pendingFeedRestore != null
+        }
+
+        val restored = vm.uiState.value
+        assertEquals(AppRoute.FEED, restored.currentRoute)
+        assertEquals("bgmCloud-02", restored.selectedBucket)
+        assertEquals("Target", restored.searchQuery)
+        assertEquals(4, restored.catalogScrollIndex)
+        assertEquals(128, restored.catalogScrollOffsetPx)
+        assertTrue(restored.shuffleMode)
+        val target = restored.pendingFeedRestore
+        assertNotNull(target)
+        assertEquals("vid-10", target?.videoId)
+        assertEquals(332_000L, target?.positionMs)
+        assertTrue(target?.wasPlaying == true)
+    }
+
+    @Test
+    fun pausedVideoStaysPausedAfterReauthAndProcessRestart() = runBlocking {
+        val pausedSnapshot = SavedPlaybackState(
+            videoId = "vid-10",
+            videoTitle = "Target Archive Video",
+            storageProject = "bgmCloud-02",
+            isOfflineEncrypted = false,
+            positionMs = 125_000L,
+            wasPlaying = false,
+            previousRoute = "FEED",
+            routeStack = listOf("HOME", "FEED"),
+            feedStartIndex = 0
+        )
+        playbackStore.save(pausedSnapshot)
+
+        // Simulate process death by constructing a brand-new MainViewModel instance
+        val restartedVm = MainViewModel(repo, adsManager, playbackStore)
+        awaitUntil { restartedVm.uiState.value.bootChecked }
+        assertNull(restartedVm.uiState.value.session)
+
+        restartedVm.loginWithSecretCode("SECRET-CODE")
+        awaitUntil {
+            restartedVm.uiState.value.session != null && restartedVm.uiState.value.pendingFeedRestore != null
+        }
+
+        val target = restartedVm.uiState.value.pendingFeedRestore
+        assertNotNull(target)
+        assertEquals("vid-10", target?.videoId)
+        assertEquals(125_000L, target?.positionMs)
+        assertFalse("Paused video must remain paused after restore", target?.wasPlaying ?: true)
+    }
+
+    @Test
+    fun expiredSession401LocksAppWithoutClearingWatchedHistory() = runBlocking {
+        val vm = MainViewModel(repo, adsManager, playbackStore)
+        awaitUntil { vm.uiState.value.bootChecked }
+        vm.loginWithSecretCode("SECRET-CODE")
+        awaitUntil {
+            vm.uiState.value.session != null && runBlocking { repo.observeCatalog().first().isNotEmpty() }
+        }
+
+        val videoEntity = repo.observeCatalog().first().first()
+        vm.markWatched(videoEntity, progressMs = 45_000L, completed = false)
+        awaitUntil {
+            runBlocking { repo.observeWatched().first().isNotEmpty() }
+        }
+
+        fakeApi.failNextStreamWith401 = true
+        val ticket = vm.resolveStreamTicket("vid-10", forceRefresh = true)
+        assertNull(ticket)
+        assertNull(vm.uiState.value.session)
+        assertEquals("Session expired or revoked.", vm.uiState.value.authError)
+
+        val historyAfterLock = repo.observeWatched().first()
+        assertEquals(1, historyAfterLock.size)
+        assertEquals("vid-10", historyAfterLock.first().videoId)
+    }
+
+    @Test
+    fun deletedVideoRestoresGracefullyToHomeWithBanner() = runBlocking {
+        playbackStore.save(
+            SavedPlaybackState(
+                videoId = "deleted-vid-99",
+                videoTitle = "Removed Clip",
+                storageProject = "bgmCloud-01",
+                isOfflineEncrypted = false,
+                positionMs = 99_000L,
+                wasPlaying = true,
+                previousRoute = "FEED",
+                routeStack = listOf("HOME", "FEED")
+            )
+        )
+        val vm = MainViewModel(repo, adsManager, playbackStore)
+        awaitUntil { vm.uiState.value.bootChecked }
+
+        vm.loginWithSecretCode("SECRET-CODE")
+        awaitUntil {
+            vm.uiState.value.session != null && vm.uiState.value.statusBanner != null
+        }
+
+        assertEquals(AppRoute.HOME, vm.uiState.value.currentRoute)
+        assertNull(vm.uiState.value.pendingFeedRestore)
+        assertEquals("Previously watched video is unavailable.", vm.uiState.value.statusBanner)
+    }
+
+    @Test
+    fun deletedOfflineVideoRestoresGracefullyWithBanner() = runBlocking {
+        playbackStore.save(
+            SavedPlaybackState(
+                videoId = "missing-offline-vid",
+                videoTitle = "Deleted Offline Clip",
+                storageProject = "bgmCloud-01",
+                isOfflineEncrypted = true,
+                positionMs = 50_000L,
+                wasPlaying = true,
+                previousRoute = "SAVED",
+                routeStack = listOf("HOME", "SAVED")
+            )
+        )
+        val vm = MainViewModel(repo, adsManager, playbackStore)
+        awaitUntil { vm.uiState.value.bootChecked }
+
+        vm.loginWithSecretCode("SECRET-CODE")
+        awaitUntil {
+            vm.uiState.value.session != null && vm.uiState.value.statusBanner != null
+        }
+
+        assertNull(vm.uiState.value.activePlayer)
+        assertEquals("Previously watched offline video is no longer available.", vm.uiState.value.statusBanner)
+    }
+
+    @Test
+    fun existingOfflineVideoRestoresIntoOverlayWithExactPositionAndPlayState() = runBlocking {
+        val validOffline = SavedVideoEntity(
+            videoId = "offline-vid-1",
+            title = "Vault Clip",
+            storageProject = "bgmCloud-04",
+            durationMs = 300_000L,
+            width = 1080,
+            height = 1920,
+            localFilePath = "/tmp/fake.enc",
+            plaintextSizeBytes = 1024L,
+            encryptedSizeBytes = 1040L,
+            wrappedDekCipherBase64 = "abc",
+            wrappedDekIvBase64 = "def",
+            baseNonceBase64 = "ghi",
+            sha256Hex = "000",
+            savedAtEpochMs = System.currentTimeMillis(),
+            expiresAtEpochMs = System.currentTimeMillis() + 86_400_000L
+        )
+        db.savedVideosDao().upsert(validOffline)
+
+        playbackStore.save(
+            SavedPlaybackState(
+                videoId = "offline-vid-1",
+                videoTitle = "Vault Clip",
+                storageProject = "bgmCloud-04",
+                isOfflineEncrypted = true,
+                positionMs = 88_000L,
+                wasPlaying = false,
+                previousRoute = "SAVED",
+                routeStack = listOf("HOME", "SAVED")
+            )
+        )
+
+        val vm = MainViewModel(repo, adsManager, playbackStore)
+        awaitUntil { vm.uiState.value.bootChecked }
+
+        vm.loginWithSecretCode("SECRET-CODE")
+        awaitUntil {
+            vm.uiState.value.session != null && vm.uiState.value.activePlayer != null
+        }
+
+        val active = vm.uiState.value.activePlayer
+        assertNotNull(active)
+        assertEquals("offline-vid-1", active?.videoId)
+        assertTrue(active?.isOfflineEncrypted == true)
+        assertEquals(88_000L, active?.initialPositionMs)
+        assertFalse(active?.initialPlayWhenReady ?: true)
+    }
+}

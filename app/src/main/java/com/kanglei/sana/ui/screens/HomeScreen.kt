@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
@@ -34,6 +35,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -43,7 +46,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.kanglei.sana.ads.UnityAdsManager
 import com.kanglei.sana.ads.UnityBannerSlot
+import kotlinx.coroutines.flow.distinctUntilChanged
 import com.kanglei.sana.core.config.BackendConfig
 import com.kanglei.sana.data.local.BackendControlsEntity
 import com.kanglei.sana.data.local.CachedVideoEntity
@@ -64,20 +69,39 @@ fun HomeScreen(
     savedIds: Set<String>,
     savingProgress: Map<String, Float>,
     controls: BackendControlsEntity,
+    adsManager: UnityAdsManager,
     searchQuery: String,
     selectedBucket: String?,
     shuffleMode: Boolean,
+    initialScrollIndex: Int = 0,
+    initialScrollOffsetPx: Int = 0,
     loading: Boolean,
     statusBanner: String?,
     backendConfigured: Boolean,
     onSearchChange: (String) -> Unit,
     onBucketChange: (String?) -> Unit,
     onToggleShuffle: () -> Unit,
+    onScrollPositionChanged: (Int, Int) -> Unit = { _, _ -> },
     onRefresh: () -> Unit,
     onOpenFeedAt: (Int) -> Unit,
     onSaveVideo: (CachedVideoEntity) -> Unit,
     onDismissBanner: () -> Unit
 ) {
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialScrollIndex.coerceAtLeast(0),
+        initialFirstVisibleItemScrollOffset = initialScrollOffsetPx.coerceAtLeast(0)
+    )
+
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        }
+            .distinctUntilChanged()
+            .collect { (idx, offset) ->
+                onScrollPositionChanged(idx, offset)
+            }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -243,6 +267,7 @@ fun HomeScreen(
                 }
             } else {
                 LazyColumn(
+                    state = listState,
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -268,6 +293,7 @@ fun HomeScreen(
         // Unity Banner Ad strictly on Home screen bottom (never over full-screen video)
         UnityBannerSlot(
             enabledByBackend = controls.bannerAdsEnabled,
+            adsManager = adsManager,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
         )
     }

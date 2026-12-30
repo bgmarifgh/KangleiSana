@@ -26,6 +26,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.kanglei.sana.ads.UnityAdsDiagnostics
 import com.kanglei.sana.core.config.BackendConfig
 import com.kanglei.sana.core.config.ConfigReadiness
 import com.kanglei.sana.core.security.StoredSession
@@ -42,6 +43,7 @@ fun SystemScreen(
     flagSecureActive: Boolean,
     readiness: ConfigReadiness,
     unityStatus: String,
+    unityDiagnostics: UnityAdsDiagnostics = UnityAdsDiagnostics(),
     onSignOut: () -> Unit
 ) {
     LazyColumn(
@@ -158,11 +160,49 @@ fun SystemScreen(
                 ConfigStatusRow("UNITY BANNER UNIT", readiness.unityBannerConfigured)
                 ConfigStatusRow("UNITY REWARDED UNIT", readiness.unityRewardedConfigured)
                 Text(
-                    text = "UNITY SDK: $unityStatus · TEST MODE: ${readiness.unityTestMode}",
+                    text = "UNITY SDK: $unityStatus · MODE: ${unityDiagnostics.mode} · INIT: ${if (unityDiagnostics.initialized) "OK" else "NO"}",
                     fontFamily = MonoFontFamily,
                     fontSize = 10.sp,
                     color = CrimsonDeep
                 )
+                Text(
+                    text = "BANNER: ${unityDiagnostics.bannerState} · REWARDED: ${unityDiagnostics.rewardedState}",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    color = CrimsonDeep
+                )
+                unityDiagnostics.initError?.let { err ->
+                    Text(
+                        text = "INIT ERR: $err",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 10.sp,
+                        color = CrimsonDeep
+                    )
+                }
+                unityDiagnostics.lastBannerError?.let { err ->
+                    Text(
+                        text = "BANNER ERR: $err",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 10.sp,
+                        color = CrimsonDeep
+                    )
+                }
+                unityDiagnostics.lastRewardedError?.let { err ->
+                    Text(
+                        text = "REWARDED ERR: $err",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 10.sp,
+                        color = CrimsonDeep
+                    )
+                }
+                readiness.warnings.forEach { warning ->
+                    Text(
+                        text = "WARN: $warning",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 10.sp,
+                        color = CrimsonDeep
+                    )
+                }
                 Text(
                     text = "STORAGE PROJECTS (BACKEND ONLY): ${BackendConfig.storageProjects.joinToString(", ")}",
                     fontFamily = MonoFontFamily,

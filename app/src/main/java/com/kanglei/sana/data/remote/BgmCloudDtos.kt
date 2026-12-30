@@ -83,7 +83,9 @@ data class StreamUrlResponse(
     val videoId: String,
     val signedUrl: String,
     val storageProject: String,
-    val expiresAtEpochMs: Long
+    val expiresAtEpochMs: Long,
+    val contentType: String? = null,
+    val sizeBytes: Long? = null
 )
 
 @JsonClass(generateAdapter = true)
