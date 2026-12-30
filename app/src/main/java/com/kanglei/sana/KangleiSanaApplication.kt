@@ -3,6 +3,7 @@ package com.kanglei.sana
 import android.app.Application
 import com.example.BuildConfig
 import com.kanglei.sana.ads.UnityAdsManager
+import com.kanglei.sana.core.config.DeviceIdStore
 import com.kanglei.sana.core.config.HomePreferencesStore
 import com.kanglei.sana.core.security.EncryptedMediaStorage
 import com.kanglei.sana.core.security.KeystoreCryptoManager
@@ -11,6 +12,7 @@ import com.kanglei.sana.core.security.SessionTokenStore
 import com.kanglei.sana.data.local.KangleiSanaDatabase
 import com.kanglei.sana.data.remote.NetworkClientFactory
 import com.kanglei.sana.data.repository.KangleiSanaRepository
+import com.kanglei.sana.player.MediaThumbnailLoader
 import okhttp3.OkHttpClient
 
 class AppContainer(application: Application) {
@@ -18,6 +20,7 @@ class AppContainer(application: Application) {
     val sessionTokenStore = SessionTokenStore(application, cryptoManager)
     val playbackStateStore = SecurePlaybackStateStore(application, cryptoManager)
     val homePreferencesStore = HomePreferencesStore(application)
+    val deviceIdStore = DeviceIdStore(application)
 
     // API-only client (attaches Bearer token strictly to BGMCloud API host)
     val apiOkHttpClient: OkHttpClient = NetworkClientFactory.createOkHttpClient(
@@ -25,10 +28,12 @@ class AppContainer(application: Application) {
         enableDebugLogging = BuildConfig.DEBUG
     )
 
-    // Clean media-only client for presigned S3 streaming & offline saves (NO Bearer header)
+    // Clean media-only client for presigned S3 streaming, thumbnails, images & offline saves (NO Bearer header)
     val mediaOkHttpClient: OkHttpClient = NetworkClientFactory.createMediaOkHttpClient(
         enableDebugLogging = BuildConfig.DEBUG
     )
+
+    val mediaThumbnailLoader = MediaThumbnailLoader(application, mediaOkHttpClient)
 
     val database = KangleiSanaDatabase.getInstance(application)
     val encryptedMediaStorage = EncryptedMediaStorage(application, cryptoManager, mediaOkHttpClient)

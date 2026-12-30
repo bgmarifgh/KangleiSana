@@ -4,8 +4,9 @@ import helmet from "helmet";
 import { DbQueryFn, isDatabaseConfigured, query as defaultQuery } from "./db.js";
 import {
   clampPresignTtl,
+  classifyMediaKind,
   createS3StorageService,
-  inferVideoMimeType,
+  inferMediaMimeType,
   isValidStorageProjectId,
   STORAGE_REGION,
   StorageProjectId,
@@ -82,13 +83,64 @@ function parseAllowedOrigins(raw: string | undefined): Set<string> {
   );
 }
 
+const FREE_ACCESS_PACKAGES: Record<
+  "PACK_1" | "PACK_5" | "PACK_30",
+  { id: "PACK_1" | "PACK_5" | "PACK_30"; requiredAds: number; rewardMinutes: number; label: string }
+> = {
+  PACK_1: { id: "PACK_1", requiredAds: 1, rewardMinutes: 1, label: "1 ad = 1 minute" },
+  PACK_5: { id: "PACK_5", requiredAds: 5, rewardMinutes: 5, label: "5 ads = 5 minutes" },
+  PACK_30: { id: "PACK_30", requiredAds: 30, rewardMinutes: 30, label: "30 ads = 30 minutes" },
+};
+
+const TICKET_UNUSED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function sanitizeOwnerContactDestination(raw: string | undefined): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed || trimmed.length > 512) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const allowed = new Set(["https:", "tg:", "mailto:", "tel:"]);
+    return allowed.has(parsed.protocol) ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isGuestUsername(username: string): boolean {
+  return username.startsWith("free_") && username.length === 17;
+}
+
+function isValidEmail(value: string): boolean {
+  return value.length >= 5 && value.length <= 160 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+}
+
+function isValidUsername(value: string): boolean {
+  return /^[a-zA-Z0-9._-]{3,32}$/.test(value);
+}
+
+function isValidDeviceId(value: string): boolean {
+  return typeof value === "string" && value.trim().length >= 8 && value.trim().length <= 128;
+}
+
+function generateTicketCode(): string {
+  const raw = crypto.randomBytes(8).toString("hex").toUpperCase();
+  return `KS-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}`;
+}
+
+function maskTicketCode(code: string): string {
+  const tail = code.replace(/[^A-Z0-9]/g, "").slice(-4);
+  return `KS-****-****-${tail}`;
+}
+
 function mapVideoRow(r: Record<string, unknown>) {
+  const objectKey = String(r.object_key);
+  const inferredMime = inferMediaMimeType(objectKey, r.content_type ? String(r.content_type) : null);
   return {
     id: String(r.id),
     title: String(r.title),
     storageProject: String(r.storage_project),
     bucketName: String(r.bucket_name),
-    objectKey: String(r.object_key),
+    objectKey,
     durationMs: Number(r.duration_ms ?? 0),
     sizeBytes: Number(r.size_bytes ?? 0),
     width: Number(r.width ?? 0),
@@ -96,6 +148,8 @@ function mapVideoRow(r: Record<string, unknown>) {
     visible: Boolean(r.visible),
     available: Boolean(r.available),
     sha256: r.sha256 ? String(r.sha256) : null,
+    contentType: inferredMime,
+    mediaKind: classifyMediaKind(objectKey, inferredMime),
   };
 }
 
@@ -256,6 +310,122 @@ export function createApp(deps: AppDependencies = {}): Express {
     });
   });
 
+  // Public client configuration (no secrets, no email requirement, never invents contact details)
+  app.get("/v1/public/config", (_req, res) => {
+    const contactDestination = sanitizeOwnerContactDestination(env.OWNER_CONTACT_URL);
+    res.json({
+      ownerContactAvailable: contactDestination !== null,
+      ownerContactDestination: contactDestination,
+      unityS2sVerificationEnabled: Boolean(env.UNITY_S2S_SECRET?.trim()),
+      serverTimeEpochMs: Date.now(),
+      freeAccessPackages: Object.values(FREE_ACCESS_PACKAGES),
+    });
+  });
+
+  async function tryResolveOptionalAuth(req: Request): Promise<AuthedUser | null> {
+    const header = req.headers.authorization || "";
+    const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+    if (!token) return null;
+    try {
+      const result = await dbQuery<{
+        session_id: string;
+        user_id: string;
+        username: string;
+        role: "USER" | "ADMIN";
+        is_active: boolean;
+        revoked: boolean;
+        expires_at: Date | string;
+      }>(
+        `SELECT s.id AS session_id, u.id AS user_id, u.username, u.role, u.is_active,
+                s.revoked, s.expires_at
+           FROM ks_sessions s
+           JOIN ks_users u ON u.id = s.user_id
+          WHERE s.token_hash = $1
+          LIMIT 1`,
+        [sha256Hex(token)]
+      );
+      const row = result.rows[0];
+      const expiresAtMs = row ? new Date(row.expires_at).getTime() : 0;
+      if (!row || row.revoked || !row.is_active || !Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
+        return null;
+      }
+      return {
+        sessionId: row.session_id,
+        userId: row.user_id,
+        username: row.username,
+        role: row.role,
+        isActive: row.is_active,
+        expiresAtMs,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function issueTemporarySession(
+    user: { id: string; username: string; role: string; is_active: boolean },
+    durationMinutes: number
+  ) {
+    const sessionId = crypto.randomUUID();
+    const accessToken = crypto.randomBytes(32).toString("base64url");
+    const refreshToken = crypto.randomBytes(32).toString("base64url");
+    const nowMs = Date.now();
+    const expiresAt = new Date(nowMs + durationMinutes * 60 * 1000);
+    await dbQuery(
+      `INSERT INTO ks_sessions (id, user_id, token_hash, refresh_hash, revoked, expires_at)
+       VALUES ($1, $2, $3, $4, FALSE, $5)`,
+      [sessionId, user.id, sha256Hex(accessToken), sha256Hex(refreshToken), expiresAt]
+    );
+    return {
+      sessionId,
+      accessToken,
+      refreshToken,
+      userId: user.id,
+      username: user.username,
+      role: user.role,
+      isActive: user.is_active,
+      expiresAtEpochMs: expiresAt.getTime(),
+      serverTimeEpochMs: nowMs,
+      isTemporaryTicketSession: true,
+    };
+  }
+
+  async function getOrCreateGuestUserForDevice(deviceHash: string): Promise<{
+    id: string;
+    username: string;
+    role: string;
+    is_active: boolean;
+  }> {
+    const guestUsername = `free_${deviceHash.slice(0, 12)}`;
+    const existing = await dbQuery<{
+      id: string;
+      username: string;
+      role: string;
+      is_active: boolean;
+    }>(
+      "SELECT id, username, role, is_active FROM ks_users WHERE username = $1 LIMIT 1",
+      [guestUsername]
+    );
+    if (existing.rows[0]) {
+      return existing.rows[0];
+    }
+    const id = crypto.randomUUID();
+    // Random unguessable password hash so guest ticket accounts cannot log in with passwords
+    const randomHash = hashPassword(crypto.randomBytes(32).toString("hex"));
+    const inserted = await dbQuery<{
+      id: string;
+      username: string;
+      role: string;
+      is_active: boolean;
+    }>(
+      `INSERT INTO ks_users (id, username, email, password_hash, role, is_active)
+       VALUES ($1, $2, NULL, $3, 'USER', TRUE)
+       RETURNING id, username, role, is_active`,
+      [id, guestUsername, randomHash]
+    );
+    return inserted.rows[0];
+  }
+
   // ---------------- AUTHENTICATION ----------------
   app.post("/v1/auth/bootstrap-admin", async (req, res) => {
     try {
@@ -337,6 +507,132 @@ export function createApp(deps: AppDependencies = {}): Express {
     } catch (err) {
       console.error("Login error", err instanceof Error ? err.message : "unknown");
       res.status(500).json({ error: "Login failed" });
+    }
+  });
+
+  // Account registration: STRICTLY requires an active, non-expired, redeemed rewarded-ad ticket session.
+  // Hashes password with scrypt, activates the account immediately (is_active=TRUE, role='USER'),
+  // binds the ticket atomically so one ticket can register at most one account, and preserves
+  // the exact remaining temporary access time of the redeemed session without extending it.
+  app.post("/v1/auth/register", async (req, res) => {
+    try {
+      const auth = await tryResolveOptionalAuth(req);
+      if (!auth) {
+        res.status(403).json({
+          error: "Registration requires completing a rewarded advertisement and redeeming your access ticket first.",
+        });
+        return;
+      }
+
+      const ticketLookup = await dbQuery<{
+        id: string;
+        user_id: string | null;
+        reward_minutes: number;
+        status: string;
+        package_id: string;
+      }>(
+        `SELECT id, user_id, reward_minutes, status, package_id
+           FROM ks_access_tickets
+          WHERE redeemed_session_id = $1 AND status = 'REDEEMED'
+          LIMIT 1`,
+        [auth.sessionId]
+      );
+      const redeemedTicket = ticketLookup.rows[0];
+      if (!redeemedTicket || !redeemedTicket.user_id || !(redeemedTicket.package_id in FREE_ACCESS_PACKAGES)) {
+        res.status(403).json({
+          error: "Registration requires a successfully redeemed rewarded-ad access ticket.",
+        });
+        return;
+      }
+
+      const ownerRes = await dbQuery<{ id: string; username: string; email: string | null }>(
+        "SELECT id, username, email FROM ks_users WHERE id = $1 LIMIT 1",
+        [redeemedTicket.user_id]
+      );
+      const ticketOwner = ownerRes.rows[0];
+      if (!ticketOwner || ticketOwner.email || !isGuestUsername(ticketOwner.username)) {
+        res.status(409).json({
+          error: "This redeemed ticket has already been used to create an account.",
+        });
+        return;
+      }
+
+      const username = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+      const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+      const password = typeof req.body?.password === "string" ? req.body.password : "";
+
+      if (!isValidUsername(username)) {
+        res.status(400).json({ error: "Username must be 3-32 characters (letters, numbers, ., _, -)." });
+        return;
+      }
+      if (!isValidEmail(email)) {
+        res.status(400).json({ error: "A valid email address is required." });
+        return;
+      }
+      if (password.length < 8 || password.length > 512) {
+        res.status(400).json({ error: "Password must be at least 8 characters." });
+        return;
+      }
+
+      const duplicate = await dbQuery<{ id: string }>(
+        `SELECT id FROM ks_users
+          WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($2)
+          LIMIT 1`,
+        [username, email]
+      );
+      if (duplicate.rows[0]) {
+        res.status(409).json({ error: "Username or email is already registered." });
+        return;
+      }
+
+      const userId = crypto.randomUUID();
+      const inserted = await dbQuery<{ id: string; username: string; role: string; is_active: boolean }>(
+        `INSERT INTO ks_users (id, username, email, password_hash, role, is_active)
+         VALUES ($1, $2, $3, $4, 'USER', TRUE)
+         RETURNING id, username, role, is_active`,
+        [userId, username, email, hashPassword(password)]
+      );
+      const user = inserted.rows[0];
+
+      // Atomically claim this redeemed ticket for the newly created account (1 ticket -> max 1 account)
+      const claimed = await dbQuery<{ id: string }>(
+        `UPDATE ks_access_tickets
+            SET user_id = $1
+          WHERE id = $2 AND user_id = $3 AND status = 'REDEEMED'
+          RETURNING id`,
+        [user.id, redeemedTicket.id, redeemedTicket.user_id]
+      );
+      if (!claimed.rows[0]) {
+        await dbQuery("DELETE FROM ks_users WHERE id = $1", [user.id]);
+        res.status(409).json({
+          error: "This redeemed ticket has already been used to create an account.",
+        });
+        return;
+      }
+
+      const nowMs = Date.now();
+      const remainingAccessMs = Math.max(0, auth.expiresAtMs - nowMs);
+      res.status(201).json({
+        registered: true,
+        pendingApproval: false,
+        isActive: Boolean(user.is_active),
+        userId: user.id,
+        username: user.username,
+        sessionExpiresAtEpochMs: auth.expiresAtMs,
+        remainingAccessMs,
+        serverTimeEpochMs: nowMs,
+        isTemporaryTicketSession: true,
+        redeemedTicketId: redeemedTicket.id,
+        message: "Account created and activated. You can log in immediately. Your remaining temporary access time continues until the ticket expires.",
+      });
+    } catch (err) {
+      const pgCode = err && typeof err === "object" && "code" in err ? (err as { code?: string }).code : undefined;
+      if (pgCode === "23505") {
+        res.status(409).json({ error: "Username or email is already registered." });
+        return;
+      }
+      console.error("Registration error", err instanceof Error ? err.message : "unknown");
+      res.status(500).json({ error: "Registration failed" });
     }
   });
 
@@ -437,6 +733,20 @@ export function createApp(deps: AppDependencies = {}): Express {
 
   app.get("/v1/session/me", requireAuth, async (req: AuthedRequest, res) => {
     const controls = await getControls();
+    const ticketRes = await dbQuery<{ id: string; user_id: string | null }>(
+      "SELECT id, user_id FROM ks_access_tickets WHERE redeemed_session_id = $1 AND status = 'REDEEMED' LIMIT 1",
+      [req.auth!.sessionId]
+    );
+    const ticket = ticketRes.rows[0];
+    let registrationUnlocked = false;
+    if (ticket && ticket.user_id) {
+      const ownerRes = await dbQuery<{ id: string; username: string; email: string | null }>(
+        "SELECT id, username, email FROM ks_users WHERE id = $1 LIMIT 1",
+        [ticket.user_id]
+      );
+      const owner = ownerRes.rows[0];
+      registrationUnlocked = Boolean(owner && !owner.email && isGuestUsername(owner.username));
+    }
     res.json({
       sessionId: req.auth!.sessionId,
       userId: req.auth!.userId,
@@ -445,6 +755,8 @@ export function createApp(deps: AppDependencies = {}): Express {
       isActive: req.auth!.isActive,
       revoked: false,
       expiresAtEpochMs: req.auth!.expiresAtMs,
+      isTemporaryTicketSession: Boolean(ticket),
+      registrationUnlocked,
       controls,
     });
   });
@@ -576,13 +888,15 @@ export function createApp(deps: AppDependencies = {}): Express {
     } catch {
       // Non-fatal: presigned GET still works even if HEAD metadata probe is unavailable
     }
-    const contentType = inferVideoMimeType(String(video.object_key), headContentType);
+    const contentType = inferMediaMimeType(String(video.object_key), headContentType);
+    const mediaKind = classifyMediaKind(String(video.object_key), contentType);
     res.json({
       videoId: String(video.id),
       signedUrl,
       storageProject: String(video.storage_project),
       expiresAtEpochMs: Date.now() + streamTtlSec * 1000,
       contentType,
+      mediaKind,
       sizeBytes: headSizeBytes,
     });
   });
@@ -731,6 +1045,373 @@ export function createApp(deps: AppDependencies = {}): Express {
       rewardVerificationToken: verificationToken,
       expiresAtEpochMs: expiresAt.getTime(),
     });
+  });
+
+  // ---------------- FREE ACCESS REWARDED AD TICKETS ----------------
+  app.post("/v1/free-access/batches", async (req, res) => {
+    try {
+      const controls = await getControls();
+      if (!controls.rewardedAdsEnabled) {
+        res.status(423).json({ error: "Rewarded ads are currently disabled by administrator." });
+        return;
+      }
+      const rawPkg = typeof req.body?.packageId === "string" ? req.body.packageId.trim().toUpperCase() : "";
+      const rawDeviceId = typeof req.body?.deviceId === "string" ? req.body.deviceId.trim() : "";
+      if (!(rawPkg in FREE_ACCESS_PACKAGES)) {
+        res.status(400).json({ error: "Invalid packageId. Choose PACK_1, PACK_5, or PACK_30." });
+        return;
+      }
+      if (!isValidDeviceId(rawDeviceId)) {
+        res.status(400).json({ error: "Valid deviceId required." });
+        return;
+      }
+      const pkg = FREE_ACCESS_PACKAGES[rawPkg as keyof typeof FREE_ACCESS_PACKAGES];
+      const auth = await tryResolveOptionalAuth(req);
+      const batchId = crypto.randomUUID();
+      const deviceHash = sha256Hex(rawDeviceId);
+
+      await dbQuery(
+        `INSERT INTO ks_ticket_batches
+           (id, user_id, device_id_hash, package_id, required_ads, completed_ads, reward_minutes, status)
+         VALUES ($1, $2, $3, $4, $5, 0, $6, 'IN_PROGRESS')`,
+        [batchId, auth?.userId ?? null, deviceHash, pkg.id, pkg.requiredAds, pkg.rewardMinutes]
+      );
+
+      res.status(201).json({
+        batchId,
+        packageId: pkg.id,
+        requiredAds: pkg.requiredAds,
+        completedAds: 0,
+        rewardMinutes: pkg.rewardMinutes,
+        status: "IN_PROGRESS",
+        serverTimeEpochMs: Date.now(),
+      });
+    } catch (err) {
+      console.error("Create ticket batch error", err instanceof Error ? err.message : "unknown");
+      res.status(500).json({ error: "Unable to create reward package batch" });
+    }
+  });
+
+  app.post("/v1/free-access/batches/:batchId/complete-ad", async (req, res) => {
+    try {
+      const batchId = req.params.batchId;
+      if (!isValidUuid(batchId)) {
+        res.status(400).json({ error: "Invalid batchId" });
+        return;
+      }
+      const rawDeviceId = typeof req.body?.deviceId === "string" ? req.body.deviceId.trim() : "";
+      const adUnitId = typeof req.body?.adUnitId === "string" ? req.body.adUnitId.trim() : "";
+      const completionToken = typeof req.body?.completionToken === "string" ? req.body.completionToken.trim() : "";
+      const hmacSignature = typeof req.body?.hmacSignature === "string" ? req.body.hmacSignature.trim() : "";
+
+      if (!isValidDeviceId(rawDeviceId) || !adUnitId || !completionToken || completionToken.length > 512) {
+        res.status(400).json({ error: "Valid deviceId, adUnitId, and completionToken are required." });
+        return;
+      }
+      const deviceHash = sha256Hex(rawDeviceId);
+
+      // If UNITY_S2S_SECRET is configured, require a valid HMAC-SHA256 signature over batchId:adUnitId:completionToken
+      const s2sSecret = env.UNITY_S2S_SECRET?.trim() ?? "";
+      let verifiedVia: "S2S_HMAC" | "CALLBACK_PROOF" = "CALLBACK_PROOF";
+      if (s2sSecret) {
+        const expected = crypto
+          .createHmac("sha256", s2sSecret)
+          .update(`${batchId}:${adUnitId}:${completionToken}`, "utf8")
+          .digest("hex");
+        if (!hmacSignature || !timingSafeEqualStrings(hmacSignature.toLowerCase(), expected.toLowerCase())) {
+          res.status(403).json({ error: "Reward verification signature rejected." });
+          return;
+        }
+        verifiedVia = "S2S_HMAC";
+      }
+
+      const batchRes = await dbQuery<{
+        id: string;
+        user_id: string | null;
+        device_id_hash: string;
+        package_id: "PACK_1" | "PACK_5" | "PACK_30";
+        required_ads: number;
+        completed_ads: number;
+        reward_minutes: number;
+        status: string;
+      }>(
+        "SELECT * FROM ks_ticket_batches WHERE id = $1 LIMIT 1",
+        [batchId]
+      );
+      const batch = batchRes.rows[0];
+      if (!batch || batch.device_id_hash !== deviceHash) {
+        res.status(404).json({ error: "Reward batch not found." });
+        return;
+      }
+      if (batch.status !== "IN_PROGRESS") {
+        res.status(409).json({ error: "Reward batch is already completed or cancelled." });
+        return;
+      }
+
+      const completionHash = sha256Hex(`${batchId}:${completionToken}`);
+      const existingProof = await dbQuery<{ completion_hash: string }>(
+        "SELECT completion_hash FROM ks_reward_completions WHERE completion_hash = $1 LIMIT 1",
+        [completionHash]
+      );
+      if (existingProof.rows[0]) {
+        res.status(409).json({ error: "Duplicate rewarded ad completion rejected." });
+        return;
+      }
+
+      await dbQuery(
+        `INSERT INTO ks_reward_completions (completion_hash, batch_id, ad_unit_id, verified_via)
+         VALUES ($1, $2, $3, $4)`,
+        [completionHash, batchId, adUnitId, verifiedVia]
+      );
+
+      const newCompleted = Math.min(batch.required_ads, Number(batch.completed_ads) + 1);
+      const isNowComplete = newCompleted >= batch.required_ads;
+      const newStatus = isNowComplete ? "COMPLETED" : "IN_PROGRESS";
+
+      await dbQuery(
+        `UPDATE ks_ticket_batches
+            SET completed_ads = $1, status = $2, updated_at = NOW()
+          WHERE id = $3`,
+        [newCompleted, newStatus, batchId]
+      );
+
+      let issuedTicket: null | {
+        id: string;
+        ticketCode: string;
+        ticketCodeMasked: string;
+        packageId: string;
+        rewardMinutes: number;
+        status: string;
+        issuedAtEpochMs: number;
+        expiresAtEpochMs: number;
+      } = null;
+
+      if (isNowComplete) {
+        const ticketId = crypto.randomUUID();
+        const rawCode = generateTicketCode();
+        const masked = maskTicketCode(rawCode);
+        const nowMs = Date.now();
+        const expiresAt = new Date(nowMs + TICKET_UNUSED_TTL_MS);
+        const auth = await tryResolveOptionalAuth(req);
+        const ownerUserId = batch.user_id ?? auth?.userId ?? null;
+
+        await dbQuery(
+          `INSERT INTO ks_access_tickets
+             (id, ticket_code_hash, ticket_code_masked, user_id, device_id_hash, package_id, reward_minutes, status, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, 'AVAILABLE', $8)`,
+          [ticketId, sha256Hex(rawCode), masked, ownerUserId, deviceHash, batch.package_id, batch.reward_minutes, expiresAt]
+        );
+        issuedTicket = {
+          id: ticketId,
+          ticketCode: rawCode,
+          ticketCodeMasked: masked,
+          packageId: batch.package_id,
+          rewardMinutes: batch.reward_minutes,
+          status: "AVAILABLE",
+          issuedAtEpochMs: nowMs,
+          expiresAtEpochMs: expiresAt.getTime(),
+        };
+      }
+
+      res.json({
+        batch: {
+          batchId: batch.id,
+          packageId: batch.package_id,
+          requiredAds: Number(batch.required_ads),
+          completedAds: newCompleted,
+          rewardMinutes: Number(batch.reward_minutes),
+          status: newStatus,
+        },
+        issuedTicket,
+        verifiedVia,
+        serverTimeEpochMs: Date.now(),
+      });
+    } catch (err) {
+      console.error("Complete ad error", err instanceof Error ? err.message : "unknown");
+      res.status(500).json({ error: "Unable to record rewarded ad completion" });
+    }
+  });
+
+  app.post("/v1/free-access/tickets/redeem", async (req, res) => {
+    try {
+      const ticketCode = typeof req.body?.ticketCode === "string" ? req.body.ticketCode.trim().toUpperCase() : "";
+      const rawDeviceId = typeof req.body?.deviceId === "string" ? req.body.deviceId.trim() : "";
+      if (!ticketCode || ticketCode.length > 64) {
+        res.status(400).json({ error: "Valid ticketCode is required." });
+        return;
+      }
+      if (!isValidDeviceId(rawDeviceId)) {
+        res.status(400).json({ error: "Valid deviceId is required." });
+        return;
+      }
+      const codeHash = sha256Hex(ticketCode);
+      const deviceHash = sha256Hex(rawDeviceId);
+
+      const lookup = await dbQuery<{
+        id: string;
+        user_id: string | null;
+        device_id_hash: string;
+        reward_minutes: number;
+        status: string;
+        expires_at: Date | string;
+      }>(
+        "SELECT id, user_id, device_id_hash, reward_minutes, status, expires_at FROM ks_access_tickets WHERE ticket_code_hash = $1 LIMIT 1",
+        [codeHash]
+      );
+      const ticket = lookup.rows[0];
+      if (!ticket) {
+        res.status(404).json({ error: "Ticket not found or invalid." });
+        return;
+      }
+      if (ticket.status === "REDEEMED") {
+        res.status(409).json({ error: "This ticket has already been redeemed." });
+        return;
+      }
+      const expiresMs = new Date(ticket.expires_at).getTime();
+      if (ticket.status === "EXPIRED" || !Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+        await dbQuery("UPDATE ks_access_tickets SET status = 'EXPIRED' WHERE id = $1", [ticket.id]);
+        res.status(410).json({ error: "This ticket has expired." });
+        return;
+      }
+
+      const auth = await tryResolveOptionalAuth(req);
+      let sessionUser: { id: string; username: string; role: string; is_active: boolean };
+      if (auth) {
+        sessionUser = { id: auth.userId, username: auth.username, role: auth.role, is_active: auth.isActive };
+      } else if (ticket.user_id) {
+        const uRes = await dbQuery<{ id: string; username: string; role: string; is_active: boolean }>(
+          "SELECT id, username, role, is_active FROM ks_users WHERE id = $1 LIMIT 1",
+          [ticket.user_id]
+        );
+        sessionUser = uRes.rows[0] ?? (await getOrCreateGuestUserForDevice(deviceHash));
+      } else {
+        sessionUser = await getOrCreateGuestUserForDevice(deviceHash);
+      }
+
+      const controls = await getControls();
+      if (!controls.appAccessEnabled && sessionUser.role !== "ADMIN") {
+        res.status(423).json({ error: "Application access disabled by administrator." });
+        return;
+      }
+
+      // Atomic single-use claim prevents duplicate/concurrent redemption
+      const redeemed = await dbQuery<{ id: string; reward_minutes: number }>(
+        `UPDATE ks_access_tickets
+            SET status = 'REDEEMED', redeemed_at = NOW(), user_id = $2
+          WHERE id = $1 AND status = 'AVAILABLE' AND expires_at > NOW()
+          RETURNING id, reward_minutes`,
+        [ticket.id, sessionUser.id]
+      );
+      if (!redeemed.rows[0]) {
+        res.status(409).json({ error: "Ticket was already redeemed or expired." });
+        return;
+      }
+
+      const session = await issueTemporarySession(sessionUser, Number(redeemed.rows[0].reward_minutes));
+      await dbQuery(
+        "UPDATE ks_access_tickets SET redeemed_session_id = $1 WHERE id = $2",
+        [session.sessionId, ticket.id]
+      );
+
+      res.json({
+        ...session,
+        redeemedTicketId: ticket.id,
+        rewardMinutes: Number(redeemed.rows[0].reward_minutes),
+      });
+    } catch (err) {
+      console.error("Redeem ticket error", err instanceof Error ? err.message : "unknown");
+      res.status(500).json({ error: "Unable to redeem ticket" });
+    }
+  });
+
+  app.get("/v1/tickets/me", async (req, res) => {
+    try {
+      const auth = await tryResolveOptionalAuth(req);
+      const rawDeviceId = typeof req.headers["x-device-id"] === "string"
+        ? req.headers["x-device-id"].trim()
+        : typeof req.query.deviceId === "string"
+          ? req.query.deviceId.trim()
+          : "";
+
+      if (!auth && !isValidDeviceId(rawDeviceId)) {
+        res.status(401).json({ error: "Authentication or valid X-Device-Id required." });
+        return;
+      }
+
+      const deviceHash = isValidDeviceId(rawDeviceId) ? sha256Hex(rawDeviceId) : null;
+      const rows = auth
+        ? await dbQuery<{
+            id: string;
+            ticket_code_masked: string;
+            package_id: string;
+            reward_minutes: number;
+            status: string;
+            issued_at: Date | string;
+            redeemed_at: Date | string | null;
+            expires_at: Date | string;
+          }>(
+            deviceHash
+              ? `SELECT id, ticket_code_masked, package_id, reward_minutes, status, issued_at, redeemed_at, expires_at
+                   FROM ks_access_tickets
+                  WHERE user_id = $1 OR device_id_hash = $2
+                  ORDER BY issued_at DESC`
+              : `SELECT id, ticket_code_masked, package_id, reward_minutes, status, issued_at, redeemed_at, expires_at
+                   FROM ks_access_tickets
+                  WHERE user_id = $1
+                  ORDER BY issued_at DESC`,
+            deviceHash ? [auth.userId, deviceHash] : [auth.userId]
+          )
+        : await dbQuery<{
+            id: string;
+            ticket_code_masked: string;
+            package_id: string;
+            reward_minutes: number;
+            status: string;
+            issued_at: Date | string;
+            redeemed_at: Date | string | null;
+            expires_at: Date | string;
+          }>(
+            `SELECT id, ticket_code_masked, package_id, reward_minutes, status, issued_at, redeemed_at, expires_at
+               FROM ks_access_tickets
+              WHERE device_id_hash = $1
+              ORDER BY issued_at DESC`,
+            [deviceHash]
+          );
+
+      const nowMs = Date.now();
+      const tickets = rows.rows.map((r) => {
+        const expMs = new Date(r.expires_at).getTime();
+        const effectiveStatus = r.status === "AVAILABLE" && expMs <= nowMs ? "EXPIRED" : r.status;
+        return {
+          id: String(r.id),
+          ticketCodeMasked: String(r.ticket_code_masked),
+          packageId: String(r.package_id),
+          rewardMinutes: Number(r.reward_minutes),
+          status: effectiveStatus,
+          issuedAtEpochMs: new Date(r.issued_at).getTime(),
+          redeemedAtEpochMs: r.redeemed_at ? new Date(r.redeemed_at).getTime() : null,
+          expiresAtEpochMs: expMs,
+        };
+      });
+
+      const available = tickets.filter((t) => t.status === "AVAILABLE").length;
+      const redeemed = tickets.filter((t) => t.status === "REDEEMED").length;
+      const expired = tickets.filter((t) => t.status === "EXPIRED").length;
+
+      res.json({
+        summary: {
+          total: tickets.length,
+          available,
+          redeemed,
+          expired,
+        },
+        tickets,
+        serverTimeEpochMs: nowMs,
+      });
+    } catch (err) {
+      console.error("Ticket lookup error", err instanceof Error ? err.message : "unknown");
+      res.status(500).json({ error: "Unable to load tickets" });
+    }
   });
 
   // ---------------- ADMIN CONTROLS & READ-ONLY ARCHIVE LISTING ----------------

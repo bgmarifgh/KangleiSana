@@ -187,7 +187,7 @@ fun SystemScreen(
                     color = CrimsonDeep
                 )
                 Text(
-                    text = "MODE: ${unityDiagnostics.mode} (${if (unityDiagnostics.testModeExplicit) "EXPLICIT" else "DEFAULT"}) · PROD READY: ${if (unityDiagnostics.productionReady) "YES" else "NO"}",
+                    text = "MODE: ${unityDiagnostics.mode} · PROD MODE: ${if (unityDiagnostics.mode == "PRODUCTION") "ENABLED" else "DISABLED"} (${if (unityDiagnostics.testModeExplicit) "EXPLICIT" else "DEFAULT"})",
                     fontFamily = MonoFontFamily,
                     fontSize = 10.sp,
                     color = CrimsonDeep
@@ -199,7 +199,13 @@ fun SystemScreen(
                     color = CrimsonDeep
                 )
                 Text(
-                    text = "BANNER RESULT: ${unityDiagnostics.lastBannerResult} · ATTEMPTS: ${unityDiagnostics.bannerAttemptCount} · NO FILL: ${unityDiagnostics.bannerNoFillCount}",
+                    text = "BANNER RESULT: ${unityDiagnostics.lastBannerResult} · ERROR CODE: ${unityDiagnostics.lastBannerErrorCode}",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    color = CrimsonDeep
+                )
+                Text(
+                    text = "BANNER LOADED OK: ${unityDiagnostics.bannerSuccessCount} · NO FILL: ${unityDiagnostics.bannerNoFillCount} · ATTEMPTS: ${unityDiagnostics.bannerAttemptCount}",
                     fontFamily = MonoFontFamily,
                     fontSize = 10.sp,
                     color = CrimsonDeep

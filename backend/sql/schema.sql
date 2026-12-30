@@ -96,3 +96,47 @@ INSERT INTO ks_controls (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 CREATE INDEX IF NOT EXISTS idx_ks_videos_project ON ks_videos(storage_project);
 CREATE INDEX IF NOT EXISTS idx_ks_videos_visible ON ks_videos(visible, available);
 CREATE INDEX IF NOT EXISTS idx_ks_sessions_user ON ks_sessions(user_id, revoked);
+
+-- ---------------------------------------------------------------------------
+-- Additive tables for FREE rewarded-ad access tickets (existing tables intact)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ks_ticket_batches (
+    id UUID PRIMARY KEY,
+    user_id UUID REFERENCES ks_users(id) ON DELETE CASCADE,
+    device_id_hash TEXT NOT NULL,
+    package_id TEXT NOT NULL CHECK (package_id IN ('PACK_1', 'PACK_5', 'PACK_30')),
+    required_ads INT NOT NULL CHECK (required_ads IN (1, 5, 30)),
+    completed_ads INT NOT NULL DEFAULT 0 CHECK (completed_ads >= 0),
+    reward_minutes INT NOT NULL CHECK (reward_minutes IN (1, 5, 30)),
+    status TEXT NOT NULL DEFAULT 'IN_PROGRESS' CHECK (status IN ('IN_PROGRESS', 'COMPLETED', 'CANCELLED')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ks_reward_completions (
+    completion_hash TEXT PRIMARY KEY,
+    batch_id UUID NOT NULL REFERENCES ks_ticket_batches(id) ON DELETE CASCADE,
+    ad_unit_id TEXT NOT NULL,
+    verified_via TEXT NOT NULL CHECK (verified_via IN ('S2S_HMAC', 'CALLBACK_PROOF')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ks_access_tickets (
+    id UUID PRIMARY KEY,
+    ticket_code_hash TEXT NOT NULL UNIQUE,
+    ticket_code_masked TEXT NOT NULL,
+    user_id UUID REFERENCES ks_users(id) ON DELETE CASCADE,
+    device_id_hash TEXT NOT NULL,
+    package_id TEXT NOT NULL CHECK (package_id IN ('PACK_1', 'PACK_5', 'PACK_30')),
+    reward_minutes INT NOT NULL CHECK (reward_minutes IN (1, 5, 30)),
+    status TEXT NOT NULL DEFAULT 'AVAILABLE' CHECK (status IN ('AVAILABLE', 'REDEEMED', 'EXPIRED')),
+    issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    redeemed_at TIMESTAMPTZ,
+    expires_at TIMESTAMPTZ NOT NULL,
+    redeemed_session_id UUID REFERENCES ks_sessions(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ks_ticket_batches_device ON ks_ticket_batches(device_id_hash, status);
+CREATE INDEX IF NOT EXISTS idx_ks_access_tickets_user ON ks_access_tickets(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_ks_access_tickets_device ON ks_access_tickets(device_id_hash, status);
+

@@ -161,4 +161,12 @@ object PlaybackDiagnostics {
             "VideoSize videoId=$videoId ${size.width}x${size.height} rot=${size.unappliedRotationDegrees}"
         )
     }
+
+    fun logPlaybackSpeed(videoId: String, speed: Float, pitch: Float, reason: String) {
+        Log.d(
+            TAG,
+            "PlaybackSpeed videoId=$videoId speed=${PlaybackSpeedPolicy.formatSpeed(speed)} " +
+                "rawSpeed=$speed pitch=$pitch reason=$reason"
+        )
+    }
 }

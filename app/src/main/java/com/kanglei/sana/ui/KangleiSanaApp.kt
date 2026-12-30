@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AdminPanelSettings
+import androidx.compose.material.icons.filled.ConfirmationNumber
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
@@ -41,12 +42,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kanglei.sana.AppContainer
 import com.kanglei.sana.ui.screens.AdminScreen
 import com.kanglei.sana.ui.screens.AuthScreen
+import com.kanglei.sana.ui.screens.CreateAccountScreen
 import com.kanglei.sana.ui.screens.FeedScreen
 import com.kanglei.sana.ui.screens.HistoryScreen
 import com.kanglei.sana.ui.screens.HomeScreen
+import com.kanglei.sana.ui.screens.ImageViewerScreen
 import com.kanglei.sana.ui.screens.OverlayPlayerScreen
 import com.kanglei.sana.ui.screens.SavedScreen
 import com.kanglei.sana.ui.screens.SystemScreen
+import com.kanglei.sana.ui.screens.TicketsScreen
 import com.kanglei.sana.ui.theme.CrimsonDeep
 import com.kanglei.sana.ui.theme.KangleiSanaTheme
 import com.kanglei.sana.ui.theme.MonoFontFamily
@@ -93,8 +97,21 @@ fun KangleiSanaApp(
                 errorMessage = state.authError,
                 configReadiness = state.configReadiness,
                 flagSecureActive = flagSecureActive,
+                ownerContactDestination = state.resolvedOwnerContactDestination,
+                rewardedAdsEnabled = controls.rewardedAdsEnabled,
+                adsManager = container.unityAdsManager,
+                activeBatch = state.activeBatch,
+                latestIssuedTicket = state.latestIssuedTicket,
+                ticketSummary = state.ticketSummary,
+                freeAccessLoading = state.freeAccessLoading,
+                freeAccessStatus = state.freeAccessStatus,
+                freeAccessError = state.freeAccessError,
                 onLogin = viewModel::loginWithCredentials,
-                onSecretCode = viewModel::loginWithSecretCode
+                onSecretCode = viewModel::loginWithSecretCode,
+                onStartFreeBatch = viewModel::startFreeAccessBatch,
+                onFreeAdOutcome = viewModel::handleFreeAccessAdOutcome,
+                onRedeemTicket = viewModel::redeemTicketCode,
+                onRefreshTickets = viewModel::refreshTickets
             )
             return@KangleiSanaTheme
         }
@@ -114,10 +131,23 @@ fun KangleiSanaApp(
 
         val watchedIds = watchedHistory.map { it.videoId }.toSet()
         val savedIds = savedVideos.map { it.videoId }.toSet()
+        val videoCatalog = catalog.filter { !viewModel.isImageItem(it) }
+        val imageCatalog = catalog.filter { viewModel.isImageItem(it) }
+
+        if (state.currentRoute == AppRoute.IMAGE_VIEWER) {
+            ImageViewerScreen(
+                images = imageCatalog,
+                startIndex = state.imageViewerStartIndex,
+                thumbnailLoader = container.mediaThumbnailLoader,
+                resolveStreamTicket = viewModel::resolveStreamTicket,
+                onBack = { viewModel.navigateBack() }
+            )
+            return@KangleiSanaTheme
+        }
 
         if (state.currentRoute == AppRoute.FEED) {
             FeedScreen(
-                videos = catalog,
+                videos = videoCatalog,
                 startIndex = state.feedStartIndex,
                 savedIds = savedIds,
                 watchedIds = watchedIds,
@@ -148,6 +178,7 @@ fun KangleiSanaApp(
             add(NavTab(AppRoute.FEED, "FEED", Icons.Default.PlayCircle, "nav_feed"))
             add(NavTab(AppRoute.HISTORY, "WATCH", Icons.Default.History, "nav_history"))
             add(NavTab(AppRoute.SAVED, "SAVED", Icons.Default.Download, "nav_saved"))
+            add(NavTab(AppRoute.TICKETS, "TIX", Icons.Default.ConfirmationNumber, "nav_tickets"))
             if (session.isAdmin) {
                 add(NavTab(AppRoute.ADMIN, "ADMIN", Icons.Default.AdminPanelSettings, "nav_admin"))
             }
@@ -188,13 +219,26 @@ fun KangleiSanaApp(
                         onLoadMore = viewModel::loadMoreCatalog,
                         onRefresh = viewModel::refreshCatalog,
                         onOpenFeedAt = viewModel::openFeedAt,
+                        onOpenMediaItem = { item -> viewModel.openMediaItem(item, catalog) },
+                        isImageItem = viewModel::isImageItem,
+                        thumbnailLoader = container.mediaThumbnailLoader,
+                        resolveStreamTicket = viewModel::resolveStreamTicket,
+                        savedTicketsCount = state.ticketSummary.available,
+                        isTemporarySession = state.isTemporarySession,
+                        tempAccessRemainingMs = state.tempAccessRemainingMs,
+                        canCreateAccount = state.canCreateAccount,
+                        onOpenCreateAccount = {
+                            viewModel.clearRegistrationFeedback()
+                            viewModel.navigateTo(AppRoute.REGISTER)
+                        },
+                        onOpenTickets = { viewModel.navigateTo(AppRoute.TICKETS) },
                         onSaveVideo = viewModel::saveVideoExplicitly,
                         onDismissBanner = viewModel::dismissBanner
                     )
                     AppRoute.HISTORY -> HistoryScreen(
                         entries = watchedHistory,
                         onReplayVideo = { videoId ->
-                            val idx = catalog.indexOfFirst { it.id == videoId }.coerceAtLeast(0)
+                            val idx = videoCatalog.indexOfFirst { it.id == videoId }.coerceAtLeast(0)
                             viewModel.openFeedAt(idx)
                         },
                         onClearHistory = viewModel::clearHistory
@@ -209,6 +253,23 @@ fun KangleiSanaApp(
                         onDeleteSaved = viewModel::deleteSaved,
                         onRewardOutcome = viewModel::handleRewardOutcome,
                         onDismissBanner = viewModel::dismissBanner
+                    )
+                    AppRoute.TICKETS -> TicketsScreen(
+                        summary = state.ticketSummary,
+                        tickets = state.ticketHistory,
+                        isTemporarySession = state.isTemporarySession,
+                        tempAccessRemainingMs = state.tempAccessRemainingMs,
+                        onRefresh = viewModel::refreshTickets
+                    )
+                    AppRoute.REGISTER -> CreateAccountScreen(
+                        canCreateAccount = state.canCreateAccount,
+                        isTemporarySession = state.isTemporarySession,
+                        tempAccessRemainingMs = state.tempAccessRemainingMs,
+                        loading = state.registerLoading,
+                        statusMessage = state.registerStatus,
+                        errorMessage = state.registerError,
+                        onRegister = viewModel::registerAccount,
+                        onBack = { viewModel.navigateBack() }
                     )
                     AppRoute.ADMIN -> AdminScreen(
                         isAdmin = session.isAdmin,
@@ -232,7 +293,7 @@ fun KangleiSanaApp(
                         onRetryBanner = { container.unityAdsManager.requestBannerRetry(manual = true) },
                         onSignOut = viewModel::signOut
                     )
-                    AppRoute.FEED -> Unit
+                    AppRoute.FEED, AppRoute.IMAGE_VIEWER -> Unit
                 }
             }
 

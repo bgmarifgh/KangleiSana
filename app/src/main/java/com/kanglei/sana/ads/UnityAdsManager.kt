@@ -63,8 +63,10 @@ data class UnityAdsDiagnostics(
     val bannerState: String = "IDLE",
     val bannerSize: String = "${BannerRetryPolicy.BANNER_WIDTH}x${BannerRetryPolicy.BANNER_HEIGHT}",
     val lastBannerResult: String = "NONE",
+    val lastBannerErrorCode: String = "NONE",
     val lastBannerError: String? = null,
     val bannerAttemptCount: Int = 0,
+    val bannerSuccessCount: Int = 0,
     val bannerNoFillCount: Int = 0,
     val lastBannerAttemptEpochMs: Long = 0L,
     val nextBannerRetryEpochMs: Long = 0L
@@ -291,6 +293,7 @@ class UnityAdsManager(private val appContext: Context) {
             _diagnostics.value = _diagnostics.value.copy(
                 bannerState = "CONFIG REQUIRED",
                 lastBannerResult = "CONFIG_MISSING",
+                lastBannerErrorCode = "CONFIG_MISSING",
                 lastBannerError = "UNITY_GAME_ID or UNITY_BANNER_AD_UNIT_ID missing"
             )
             return false
@@ -304,6 +307,7 @@ class UnityAdsManager(private val appContext: Context) {
             _diagnostics.value = _diagnostics.value.copy(
                 bannerState = "NO NETWORK",
                 lastBannerResult = "NO_NETWORK",
+                lastBannerErrorCode = "NO_NETWORK",
                 lastBannerError = "Device reports no active internet capability.",
                 lastBannerAttemptEpochMs = now,
                 nextBannerRetryEpochMs = now + 30_000L
@@ -347,13 +351,16 @@ class UnityAdsManager(private val appContext: Context) {
         bannerInFlight.set(false)
         bannerLoaded = true
         consecutiveBannerFailures = 0
-        _diagnostics.value = _diagnostics.value.copy(
+        val current = _diagnostics.value
+        _diagnostics.value = current.copy(
             bannerState = "LOADED",
             lastBannerResult = "LOADED",
+            lastBannerErrorCode = "NONE",
             lastBannerError = null,
+            bannerSuccessCount = current.bannerSuccessCount + 1,
             nextBannerRetryEpochMs = 0L
         )
-        Log.i(TAG, "Unity banner loaded successfully (mode=${modeLabel()}).")
+        Log.i(TAG, "Unity banner loaded successfully (mode=${modeLabel()}, successes=${current.bannerSuccessCount + 1}).")
     }
 
     fun onBannerShown() {
@@ -384,6 +391,7 @@ class UnityAdsManager(private val appContext: Context) {
         _diagnostics.value = current.copy(
             bannerState = nextState,
             lastBannerResult = normalizedCode,
+            lastBannerErrorCode = normalizedCode,
             lastBannerError = detail,
             bannerNoFillCount = current.bannerNoFillCount + noFillInc,
             nextBannerRetryEpochMs = nextRetry

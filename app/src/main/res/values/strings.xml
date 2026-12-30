@@ -56,4 +56,26 @@
     <string name="cd_shuffle">Toggle shuffle playback</string>
     <string name="cd_shield">Screenshot protection status</string>
     <string name="cd_app_logo">KangleiSana emblem</string>
+    <string name="auth_mode_free">FREE</string>
+    <string name="auth_mode_signup">SIGN UP</string>
+    <string name="auth_mode_owner">OWNER</string>
+    <string name="auth_username_label">USERNAME</string>
+    <string name="auth_email_label">EMAIL</string>
+    <string name="auth_confirm_password_label">CONFIRM PASSWORD</string>
+    <string name="auth_ticket_code_label">TICKET CODE</string>
+    <string name="action_create_account">CREATE ACCOUNT</string>
+    <string name="action_contact_owner">CONTACT OWNER</string>
+    <string name="action_redeem_ticket">REDEEM TICKET</string>
+    <string name="action_watch_reward_ad">WATCH REWARDED AD</string>
+    <string name="action_go_to_free">GO TO FREE</string>
+    <string name="owner_contact_unavailable">Owner contact is currently unavailable.</string>
+    <string name="signup_locked_title">CREATE ACCOUNT LOCKED</string>
+    <string name="signup_locked_body">Watch 1 completed rewarded ad in FREE, then claim and redeem the 1-minute access ticket to unlock Create Account.</string>
+    <string name="signup_unlocked_note">Your account activates immediately after ticket verification so you can log in right away. Your remaining temporary access time continues without resetting or extending.</string>
+    <string name="nav_tickets">TICKETS</string>
+    <string name="saved_tickets_title">SAVED TICKETS</string>
+    <string name="cd_open_tickets">Open saved tickets</string>
+    <string name="cd_speed_selector">Playback speed selector</string>
+    <string name="cd_image_preview">Image preview</string>
+    <string name="cd_video_thumbnail">Video thumbnail preview</string>
 </resources>

@@ -109,7 +109,8 @@ secrets {
       "KEYSTORE_BASE64",
       "KEYSTORE_PASSWORD",
       "KEY_ALIAS",
-      "KEY_PASSWORD"
+      "KEY_PASSWORD",
+      "UNITY_S2S_SECRET"
     )
   )
 }
@@ -146,7 +147,7 @@ dependencies {
   implementation(libs.androidx.media3.common)
   implementation(libs.androidx.media3.datasource.okhttp)
   implementation(libs.unity.ads)
-  // implementation(libs.coil.compose)
+  implementation(libs.coil.compose)
   implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
   // implementation(libs.firebase.firestore)

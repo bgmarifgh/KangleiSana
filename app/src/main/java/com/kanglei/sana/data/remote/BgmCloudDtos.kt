@@ -39,7 +39,9 @@ data class SessionStatusResponse(
     val isActive: Boolean,
     val revoked: Boolean,
     val expiresAtEpochMs: Long,
-    val controls: BackendControlsDto
+    val controls: BackendControlsDto,
+    val isTemporaryTicketSession: Boolean = false,
+    val registrationUnlocked: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)
@@ -66,7 +68,9 @@ data class VideoItemDto(
     val height: Int,
     val visible: Boolean,
     val available: Boolean,
-    val sha256: String? = null
+    val sha256: String? = null,
+    val contentType: String? = null,
+    val mediaKind: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -85,6 +89,7 @@ data class StreamUrlResponse(
     val storageProject: String,
     val expiresAtEpochMs: Long,
     val contentType: String? = null,
+    val mediaKind: String? = null,
     val sizeBytes: Long? = null
 )
 
@@ -167,3 +172,137 @@ data class VisibilityUpdateRequest(
 data class UserStatusUpdateRequest(
     val isActive: Boolean
 )
+
+@JsonClass(generateAdapter = true)
+data class FreeAccessPackageDto(
+    val id: String,
+    val requiredAds: Int,
+    val rewardMinutes: Int,
+    val label: String
+)
+
+@JsonClass(generateAdapter = true)
+data class PublicConfigResponse(
+    val ownerContactAvailable: Boolean = false,
+    val ownerContactDestination: String? = null,
+    val unityS2sVerificationEnabled: Boolean = false,
+    val serverTimeEpochMs: Long = 0L,
+    val freeAccessPackages: List<FreeAccessPackageDto> = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class RegisterRequest(
+    val username: String,
+    val email: String,
+    val password: String
+)
+
+@JsonClass(generateAdapter = true)
+data class RegisterResponse(
+    val registered: Boolean,
+    val pendingApproval: Boolean,
+    val userId: String,
+    val username: String,
+    val message: String,
+    val isActive: Boolean = false,
+    val sessionExpiresAtEpochMs: Long = 0L,
+    val remainingAccessMs: Long = 0L,
+    val serverTimeEpochMs: Long = 0L,
+    val isTemporaryTicketSession: Boolean = true,
+    val redeemedTicketId: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class CreateBatchRequest(
+    val packageId: String,
+    val deviceId: String
+)
+
+@JsonClass(generateAdapter = true)
+data class TicketBatchDto(
+    val batchId: String,
+    val packageId: String,
+    val requiredAds: Int,
+    val completedAds: Int,
+    val rewardMinutes: Int,
+    val status: String,
+    val serverTimeEpochMs: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class CompleteAdRequest(
+    val deviceId: String,
+    val adUnitId: String,
+    val completionToken: String,
+    val hmacSignature: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class IssuedTicketDto(
+    val id: String,
+    val ticketCode: String,
+    val ticketCodeMasked: String,
+    val packageId: String,
+    val rewardMinutes: Int,
+    val status: String,
+    val issuedAtEpochMs: Long,
+    val expiresAtEpochMs: Long
+)
+
+@JsonClass(generateAdapter = true)
+data class CompleteAdResponse(
+    val batch: TicketBatchDto,
+    val issuedTicket: IssuedTicketDto? = null,
+    val verifiedVia: String = "CALLBACK_PROOF",
+    val serverTimeEpochMs: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class RedeemTicketRequest(
+    val ticketCode: String,
+    val deviceId: String
+)
+
+@JsonClass(generateAdapter = true)
+data class RedeemTicketResponse(
+    val sessionId: String,
+    val accessToken: String,
+    val refreshToken: String,
+    val userId: String,
+    val username: String,
+    val role: String,
+    val isActive: Boolean,
+    val expiresAtEpochMs: Long,
+    val serverTimeEpochMs: Long = 0L,
+    val isTemporaryTicketSession: Boolean = true,
+    val redeemedTicketId: String,
+    val rewardMinutes: Int
+)
+
+@JsonClass(generateAdapter = true)
+data class TicketSummaryDto(
+    val total: Int = 0,
+    val available: Int = 0,
+    val redeemed: Int = 0,
+    val expired: Int = 0
+)
+
+@JsonClass(generateAdapter = true)
+data class TicketRecordDto(
+    val id: String,
+    val ticketCodeMasked: String,
+    val packageId: String,
+    val rewardMinutes: Int,
+    val status: String,
+    val issuedAtEpochMs: Long,
+    val redeemedAtEpochMs: Long? = null,
+    val expiresAtEpochMs: Long
+)
+
+@JsonClass(generateAdapter = true)
+data class TicketsMeResponse(
+    val summary: TicketSummaryDto = TicketSummaryDto(),
+    val tickets: List<TicketRecordDto> = emptyList(),
+    val serverTimeEpochMs: Long = 0L
+)
+

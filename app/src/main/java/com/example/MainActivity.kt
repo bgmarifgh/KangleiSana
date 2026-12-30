@@ -19,7 +19,8 @@ class MainActivity : ComponentActivity() {
             repository = app.container.repository,
             adsManager = app.container.unityAdsManager,
             playbackStateStore = app.container.playbackStateStore,
-            homePreferencesStore = app.container.homePreferencesStore
+            homePreferencesStore = app.container.homePreferencesStore,
+            deviceIdStore = app.container.deviceIdStore
         )
     }
 

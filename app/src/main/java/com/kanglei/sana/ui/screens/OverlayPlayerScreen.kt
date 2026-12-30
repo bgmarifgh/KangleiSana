@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
@@ -73,8 +74,10 @@ import com.example.R
 import com.kanglei.sana.core.security.EncryptedPlaybackDescriptor
 import com.kanglei.sana.core.security.KeystoreCryptoManager
 import com.kanglei.sana.player.PlaybackDiagnostics
+import com.kanglei.sana.player.PlaybackSpeedPolicy
 import com.kanglei.sana.player.PlayerFactory
 import com.kanglei.sana.ui.ActivePlayback
+import com.kanglei.sana.ui.components.PlaybackSpeedButton
 import com.kanglei.sana.ui.components.StateChip
 import com.kanglei.sana.ui.components.formatDuration
 import com.kanglei.sana.ui.theme.CrimsonDeep
@@ -121,6 +124,7 @@ fun OverlayPlayerScreen(
     var durationMs by remember { mutableLongStateOf(playback.durationMs) }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
+    var playbackSpeed by remember(playback.sourceUri) { mutableFloatStateOf(PlaybackSpeedPolicy.DEFAULT_SPEED) }
 
     val latestPlayback by rememberUpdatedState(playback)
     val latestOnSnapshot by rememberUpdatedState(onPlaybackSnapshot)
@@ -132,6 +136,10 @@ fun OverlayPlayerScreen(
             cryptoManager = cryptoManager,
             descriptorProvider = descriptorProvider
         ).apply {
+            playbackParameters = PlaybackParameters(
+                PlaybackSpeedPolicy.DEFAULT_SPEED,
+                PlaybackSpeedPolicy.DEFAULT_PITCH
+            )
             playWhenReady = playback.initialPlayWhenReady
         }
     }
@@ -140,6 +148,17 @@ fun OverlayPlayerScreen(
         playerError = null
         isBuffering = true
         hasReachedReady = false
+        playbackSpeed = PlaybackSpeedPolicy.DEFAULT_SPEED
+        player.playbackParameters = PlaybackParameters(
+            PlaybackSpeedPolicy.DEFAULT_SPEED,
+            PlaybackSpeedPolicy.DEFAULT_PITCH
+        )
+        PlaybackDiagnostics.logPlaybackSpeed(
+            videoId = playback.videoId,
+            speed = PlaybackSpeedPolicy.DEFAULT_SPEED,
+            pitch = PlaybackSpeedPolicy.DEFAULT_PITCH,
+            reason = if (retryNonce > 0) "overlay_retry_reset" else "overlay_start_reset"
+        )
         val item = PlayerFactory.buildMediaItem(uriString = playback.sourceUri)
         player.setMediaItem(item)
         val startPos = if (retryNonce == 0) playback.initialPositionMs.coerceAtLeast(0L) else positionMs
@@ -213,6 +232,16 @@ fun OverlayPlayerScreen(
 
             override fun onRenderedFirstFrame() {
                 isBuffering = false
+            }
+
+            override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                playbackSpeed = PlaybackSpeedPolicy.sanitizeSpeed(playbackParameters.speed)
+                PlaybackDiagnostics.logPlaybackSpeed(
+                    videoId = latestPlayback.videoId,
+                    speed = playbackParameters.speed,
+                    pitch = playbackParameters.pitch,
+                    reason = "overlay_listener_changed"
+                )
             }
         }
         player.addListener(listener)
@@ -393,7 +422,25 @@ fun OverlayPlayerScreen(
                     tint = CrimsonDeep
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                PlaybackSpeedButton(
+                    currentSpeed = playbackSpeed,
+                    onSelectSpeed = { speed ->
+                        val safe = PlaybackSpeedPolicy.sanitizeSpeed(speed)
+                        playbackSpeed = safe
+                        player.playbackParameters = PlaybackParameters(safe, PlaybackSpeedPolicy.DEFAULT_PITCH)
+                        PlaybackDiagnostics.logPlaybackSpeed(
+                            videoId = playback.videoId,
+                            speed = safe,
+                            pitch = PlaybackSpeedPolicy.DEFAULT_PITCH,
+                            reason = "overlay_user_selected"
+                        )
+                    },
+                    testTag = "overlay_speed_button"
+                )
                 if (scale > 1.05f) {
                     IconButton(
                         onClick = {

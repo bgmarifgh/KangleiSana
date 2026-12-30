@@ -6,6 +6,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
@@ -133,5 +134,11 @@ object PlayerFactory {
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
+            .apply {
+                playbackParameters = PlaybackParameters(
+                    PlaybackSpeedPolicy.DEFAULT_SPEED,
+                    PlaybackSpeedPolicy.DEFAULT_PITCH
+                )
+            }
     }
 }

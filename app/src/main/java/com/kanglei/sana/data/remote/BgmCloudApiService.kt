@@ -2,6 +2,7 @@ package com.kanglei.sana.data.remote
 
 import retrofit2.http.Body
 import retrofit2.http.GET
+import retrofit2.http.Header
 import retrofit2.http.PATCH
 import retrofit2.http.POST
 import retrofit2.http.PUT
@@ -80,4 +81,27 @@ interface BgmCloudApiService {
 
     @POST("v1/admin/sessions/{sessionId}/revoke")
     suspend fun revokeSession(@Path("sessionId") sessionId: String)
+
+    @GET("v1/public/config")
+    suspend fun getPublicConfig(): PublicConfigResponse
+
+    @POST("v1/auth/register")
+    suspend fun register(@Body request: RegisterRequest): RegisterResponse
+
+    @POST("v1/free-access/batches")
+    suspend fun createFreeAccessBatch(@Body request: CreateBatchRequest): TicketBatchDto
+
+    @POST("v1/free-access/batches/{batchId}/complete-ad")
+    suspend fun completeFreeAccessAd(
+        @Path("batchId") batchId: String,
+        @Body request: CompleteAdRequest
+    ): CompleteAdResponse
+
+    @POST("v1/free-access/tickets/redeem")
+    suspend fun redeemFreeAccessTicket(@Body request: RedeemTicketRequest): RedeemTicketResponse
+
+    @GET("v1/tickets/me")
+    suspend fun getMyTickets(
+        @Header("X-Device-Id") deviceId: String
+    ): TicketsMeResponse
 }

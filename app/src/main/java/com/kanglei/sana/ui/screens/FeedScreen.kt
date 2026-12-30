@@ -77,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
@@ -90,8 +91,10 @@ import com.kanglei.sana.data.local.BackendControlsEntity
 import com.kanglei.sana.data.local.CachedVideoEntity
 import com.kanglei.sana.data.repository.StreamUrlTicket
 import com.kanglei.sana.player.PlaybackDiagnostics
+import com.kanglei.sana.player.PlaybackSpeedPolicy
 import com.kanglei.sana.player.PlayerFactory
 import com.kanglei.sana.ui.PlaybackRestoreTarget
+import com.kanglei.sana.ui.components.PlaybackSpeedButton
 import com.kanglei.sana.ui.components.StateChip
 import com.kanglei.sana.ui.components.formatDuration
 import com.kanglei.sana.ui.theme.CrimsonDeep
@@ -241,6 +244,7 @@ fun FeedScreen(
     }
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { orderedVideos.size })
     var muted by remember { mutableStateOf(false) }
+    var playbackSpeed by remember { mutableFloatStateOf(PlaybackSpeedPolicy.DEFAULT_SPEED) }
 
     val player = remember {
         PlayerFactory.create(
@@ -250,6 +254,10 @@ fun FeedScreen(
             descriptorProvider = descriptorProvider
         ).apply {
             repeatMode = Player.REPEAT_MODE_ONE
+            playbackParameters = PlaybackParameters(
+                PlaybackSpeedPolicy.DEFAULT_SPEED,
+                PlaybackSpeedPolicy.DEFAULT_PITCH
+            )
             playWhenReady = restoreTarget?.wasPlaying ?: true
         }
     }
@@ -358,6 +366,17 @@ fun FeedScreen(
             override fun onRenderedFirstFrame() {
                 isBuffering = false
             }
+
+            override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                val sanitized = PlaybackSpeedPolicy.sanitizeSpeed(playbackParameters.speed)
+                playbackSpeed = sanitized
+                PlaybackDiagnostics.logPlaybackSpeed(
+                    videoId = latestVideo.id,
+                    speed = playbackParameters.speed,
+                    pitch = playbackParameters.pitch,
+                    reason = "listener_changed"
+                )
+            }
         }
         player.addListener(listener)
         onDispose {
@@ -380,13 +399,24 @@ fun FeedScreen(
         }
     }
 
-    // Reset zoom & load active video + limited preload for immediate next item URL only
+    // Reset zoom, speed to 1.0x, & load active video + limited preload for immediate next item URL only
     LaunchedEffect(pagerState.currentPage, currentVideo.id, retryNonce) {
         zoomScale = 1f
         panOffset = Offset.Zero
         currentUrlError = null
         isBuffering = true
         hasReachedReady = false
+        playbackSpeed = PlaybackSpeedPolicy.DEFAULT_SPEED
+        player.playbackParameters = PlaybackParameters(
+            PlaybackSpeedPolicy.DEFAULT_SPEED,
+            PlaybackSpeedPolicy.DEFAULT_PITCH
+        )
+        PlaybackDiagnostics.logPlaybackSpeed(
+            videoId = currentVideo.id,
+            speed = PlaybackSpeedPolicy.DEFAULT_SPEED,
+            pitch = PlaybackSpeedPolicy.DEFAULT_PITCH,
+            reason = if (retryNonce > 0) "retry_reset" else "video_transition_reset"
+        )
 
         val isSaved = currentVideo.id in savedIds
         if (!controls.streamingEnabled && !isSaved) {
@@ -666,6 +696,21 @@ fun FeedScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                PlaybackSpeedButton(
+                    currentSpeed = playbackSpeed,
+                    onSelectSpeed = { speed ->
+                        val safe = PlaybackSpeedPolicy.sanitizeSpeed(speed)
+                        playbackSpeed = safe
+                        player.playbackParameters = PlaybackParameters(safe, PlaybackSpeedPolicy.DEFAULT_PITCH)
+                        PlaybackDiagnostics.logPlaybackSpeed(
+                            videoId = currentVideo.id,
+                            speed = safe,
+                            pitch = PlaybackSpeedPolicy.DEFAULT_PITCH,
+                            reason = "user_selected"
+                        )
+                    },
+                    testTag = "feed_speed_button"
+                )
                 Text(
                     text = "${pagerState.currentPage + 1}/${orderedVideos.size}",
                     fontFamily = MonoFontFamily,

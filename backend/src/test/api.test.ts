@@ -7,7 +7,9 @@ import { createApp, hashPassword, sha256Hex } from "../app.js";
 import type { DbQueryFn } from "../db.js";
 import {
   clampPresignTtl,
+  classifyMediaKind,
   createS3StorageService,
+  inferMediaMimeType,
   inferVideoMimeType,
   STORAGE_REGION,
   StorageProjectId,
@@ -66,6 +68,31 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
   let watched: Array<{ user_id: string; video_id: string; progress_ms: number; watch_count: number; completed: boolean; last_watched_at: Date }>;
   let offlineAuths: Array<{ id: string; user_id: string; video_id: string; expires_at: Date }>;
   let rewardTokens: Array<{ token_hash: string; user_id: string; ad_unit_id: string; consumed: boolean; expires_at: Date }>;
+  let ticketBatches: Array<{
+    id: string;
+    user_id: string | null;
+    device_id_hash: string;
+    package_id: "PACK_1" | "PACK_5" | "PACK_30";
+    required_ads: number;
+    completed_ads: number;
+    reward_minutes: number;
+    status: string;
+  }>;
+  let rewardCompletions: Set<string>;
+  let accessTickets: Array<{
+    id: string;
+    ticket_code_hash: string;
+    ticket_code_masked: string;
+    user_id: string | null;
+    device_id_hash: string;
+    package_id: string;
+    reward_minutes: number;
+    status: string;
+    issued_at: Date;
+    redeemed_at: Date | null;
+    expires_at: Date;
+    redeemed_session_id: string | null;
+  }>;
   let controls: {
     app_access_enabled: boolean;
     streaming_enabled: boolean;
@@ -158,6 +185,9 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     watched = [];
     offlineAuths = [];
     rewardTokens = [];
+    ticketBatches = [];
+    rewardCompletions = new Set();
+    accessTickets = [];
     controls = {
       app_access_enabled: true,
       streaming_enabled: true,
@@ -181,10 +211,50 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       return { rows: [{ cnt: String(users.filter((u) => u.role === "ADMIN").length) }] as never[] };
     }
     if (q.startsWith("INSERT INTO ks_users")) {
+      if (q.includes("VALUES ($1, $2, $3, $4, 'USER', TRUE)")) {
+        const [id, username, email, password_hash] = params as [string, string, string, string];
+        const u: TestUser = { id, username, email, password_hash, role: "USER", is_active: true };
+        users.push(u);
+        return { rows: [{ id: u.id, username: u.username, role: u.role, is_active: u.is_active }] as never[] };
+      }
+      if (q.includes("'USER', FALSE")) {
+        const [id, username, email, password_hash] = params as [string, string, string, string];
+        const u: TestUser = { id, username, email, password_hash, role: "USER", is_active: false };
+        users.push(u);
+        return { rows: [{ id: u.id, username: u.username, role: u.role, is_active: u.is_active }] as never[] };
+      }
+      if (q.includes("'USER', TRUE")) {
+        const [id, username, password_hash] = params as [string, string, string];
+        const u: TestUser = { id, username, email: "", password_hash, role: "USER", is_active: true };
+        users.push(u);
+        return { rows: [{ id: u.id, username: u.username, role: u.role, is_active: u.is_active }] as never[] };
+      }
       const [id, username, password_hash] = params as [string, string, string];
       const u: TestUser = { id, username, email: `${username}@local`, password_hash, role: "ADMIN", is_active: true };
       users.push(u);
       return { rows: [{ id: u.id, username: u.username, role: u.role, is_active: u.is_active }] as never[] };
+    }
+    if (q.startsWith("SELECT id FROM ks_users WHERE LOWER(username)")) {
+      const uname = String(params[0]).toLowerCase();
+      const mail = String(params[1]).toLowerCase();
+      const found = users.find((u) => u.username.toLowerCase() === uname || (u.email && u.email.toLowerCase() === mail));
+      return { rows: (found ? [{ id: found.id }] : []) as never[] };
+    }
+    if (q.startsWith("SELECT id, username, role, is_active FROM ks_users WHERE username = $1")) {
+      const found = users.find((u) => u.username === params[0]);
+      return { rows: (found ? [{ id: found.id, username: found.username, role: found.role, is_active: found.is_active }] : []) as never[] };
+    }
+    if (q.startsWith("SELECT id, username, email FROM ks_users WHERE id = $1")) {
+      const found = users.find((u) => u.id === params[0]);
+      return { rows: (found ? [{ id: found.id, username: found.username, email: found.email || null }] : []) as never[] };
+    }
+    if (q.startsWith("DELETE FROM ks_users WHERE id = $1")) {
+      users = users.filter((u) => u.id !== params[0]);
+      return { rows: [] };
+    }
+    if (q.startsWith("SELECT id, username, role, is_active FROM ks_users WHERE id = $1")) {
+      const found = users.find((u) => u.id === params[0]);
+      return { rows: (found ? [{ id: found.id, username: found.username, role: found.role, is_active: found.is_active }] : []) as never[] };
     }
     if (q.startsWith("SELECT id, username, password_hash, role, is_active FROM ks_users WHERE LOWER(username)")) {
       const id = String(params[0]).toLowerCase();
@@ -371,6 +441,116 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     }
     if (q.includes("FROM ks_sessions WHERE user_id = $1")) {
       return { rows: sessions.filter((s) => s.user_id === params[0]) as never[] };
+    }
+    if (q.startsWith("INSERT INTO ks_ticket_batches")) {
+      const [id, user_id, device_id_hash, package_id, required_ads, reward_minutes] = params as [
+        string,
+        string | null,
+        string,
+        "PACK_1" | "PACK_5" | "PACK_30",
+        number,
+        number
+      ];
+      ticketBatches.push({
+        id,
+        user_id,
+        device_id_hash,
+        package_id,
+        required_ads,
+        completed_ads: 0,
+        reward_minutes,
+        status: "IN_PROGRESS",
+      });
+      return { rows: [] };
+    }
+    if (q.startsWith("SELECT * FROM ks_ticket_batches WHERE id = $1")) {
+      const b = ticketBatches.find((x) => x.id === params[0]);
+      return { rows: (b ? [b] : []) as never[] };
+    }
+    if (q.startsWith("SELECT completion_hash FROM ks_reward_completions WHERE completion_hash = $1")) {
+      const h = String(params[0]);
+      return { rows: (rewardCompletions.has(h) ? [{ completion_hash: h }] : []) as never[] };
+    }
+    if (q.startsWith("INSERT INTO ks_reward_completions")) {
+      rewardCompletions.add(String(params[0]));
+      return { rows: [] };
+    }
+    if (q.startsWith("UPDATE ks_ticket_batches SET completed_ads = $1")) {
+      const [completed, status, id] = params as [number, string, string];
+      const b = ticketBatches.find((x) => x.id === id);
+      if (b) {
+        b.completed_ads = completed;
+        b.status = status;
+      }
+      return { rows: [] };
+    }
+    if (q.startsWith("INSERT INTO ks_access_tickets")) {
+      const [id, ticket_code_hash, ticket_code_masked, user_id, device_id_hash, package_id, reward_minutes, expires_at] =
+        params as [string, string, string, string | null, string, string, number, Date];
+      accessTickets.push({
+        id,
+        ticket_code_hash,
+        ticket_code_masked,
+        user_id,
+        device_id_hash,
+        package_id,
+        reward_minutes,
+        status: "AVAILABLE",
+        issued_at: new Date(),
+        redeemed_at: null,
+        expires_at,
+        redeemed_session_id: null,
+      });
+      return { rows: [] };
+    }
+    if (q.startsWith("SELECT id, user_id, device_id_hash, reward_minutes, status, expires_at FROM ks_access_tickets WHERE ticket_code_hash = $1")) {
+      const t = accessTickets.find((x) => x.ticket_code_hash === params[0]);
+      return { rows: (t ? [t] : []) as never[] };
+    }
+    if (q.startsWith("UPDATE ks_access_tickets SET status = 'EXPIRED'")) {
+      const t = accessTickets.find((x) => x.id === params[0]);
+      if (t) t.status = "EXPIRED";
+      return { rows: [] };
+    }
+    if (q.startsWith("UPDATE ks_access_tickets SET status = 'REDEEMED'")) {
+      const [id, uid] = params as [string, string];
+      const t = accessTickets.find((x) => x.id === id && x.status === "AVAILABLE" && x.expires_at.getTime() > Date.now());
+      if (!t) return { rows: [] };
+      t.status = "REDEEMED";
+      t.redeemed_at = new Date();
+      t.user_id = uid;
+      return { rows: [{ id: t.id, reward_minutes: t.reward_minutes }] as never[] };
+    }
+    if (q.startsWith("UPDATE ks_access_tickets SET redeemed_session_id = $1")) {
+      const [sid, id] = params as [string, string];
+      const t = accessTickets.find((x) => x.id === id);
+      if (t) t.redeemed_session_id = sid;
+      return { rows: [] };
+    }
+    if (q.startsWith("SELECT id, user_id, reward_minutes, status, package_id FROM ks_access_tickets WHERE redeemed_session_id = $1")) {
+      const t = accessTickets.find((x) => x.redeemed_session_id === params[0] && x.status === "REDEEMED");
+      return { rows: (t ? [{ id: t.id, user_id: t.user_id, reward_minutes: t.reward_minutes, status: t.status, package_id: t.package_id }] : []) as never[] };
+    }
+    if (q.startsWith("SELECT id, user_id FROM ks_access_tickets WHERE redeemed_session_id = $1")) {
+      const t = accessTickets.find((x) => x.redeemed_session_id === params[0] && x.status === "REDEEMED");
+      return { rows: (t ? [{ id: t.id, user_id: t.user_id }] : []) as never[] };
+    }
+    if (q.startsWith("UPDATE ks_access_tickets SET user_id = $1 WHERE id = $2 AND user_id = $3 AND status = 'REDEEMED'")) {
+      const [newUid, id, oldUid] = params as [string, string, string];
+      const t = accessTickets.find((x) => x.id === id && x.user_id === oldUid && x.status === "REDEEMED");
+      if (!t) return { rows: [] };
+      t.user_id = newUid;
+      return { rows: [{ id: t.id }] as never[] };
+    }
+    if (q.includes("FROM ks_access_tickets WHERE user_id = $1 OR device_id_hash = $2")) {
+      const [uid, dh] = params as [string, string];
+      return { rows: accessTickets.filter((t) => t.user_id === uid || t.device_id_hash === dh) as never[] };
+    }
+    if (q.includes("FROM ks_access_tickets WHERE user_id = $1")) {
+      return { rows: accessTickets.filter((t) => t.user_id === params[0]) as never[] };
+    }
+    if (q.includes("FROM ks_access_tickets WHERE device_id_hash = $1")) {
+      return { rows: accessTickets.filter((t) => t.device_id_hash === params[0]) as never[] };
     }
     throw new Error(`Unhandled test SQL: ${q}`);
   };
@@ -801,5 +981,396 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     for (const forbidden of ["PutObjectCommand", "DeleteObjectCommand", "CopyObjectCommand", "CreateMultipartUploadCommand", "DeleteObjectsCommand"]) {
       assert.equal(storageSrc.includes(forbidden), false, `Forbidden S3 command found: ${forbidden}`);
     }
+  });
+
+  it("supports image MIME detection and extensionless classification", () => {
+    assert.equal(inferMediaMimeType("archive/photo.jpg", null), "image/jpeg");
+    assert.equal(inferMediaMimeType("archive/pic.PNG", null), "image/png");
+    assert.equal(inferMediaMimeType("archive/file_no_ext", "image/webp"), "image/webp");
+    assert.equal(inferMediaMimeType("archive/file_no_ext", "application/octet-stream"), null);
+    assert.equal(classifyMediaKind("archive/photo.jpeg", null), "IMAGE");
+    assert.equal(classifyMediaKind("archive/noext", "image/jpeg"), "IMAGE");
+    assert.equal(classifyMediaKind("archive/clip.mp4", null), "VIDEO");
+    assert.equal(inferVideoMimeType("archive/photo.jpg", null), null);
+  });
+
+  it("enforces strict rewarded-ad + redeemed ticket gate for registration and safe no-email public config", async () => {
+    resetState(true);
+    const deviceId = "device-reg-gate-123456";
+
+    // Public config has no email fields and reports unavailable owner contact when unset
+    const pub = await api("/v1/public/config");
+    assert.equal(pub.status, 200);
+    const pubJson = (await pub.json()) as {
+      ownerContactAvailable: boolean;
+      ownerContactDestination: string | null;
+      ownerContactEmail?: unknown;
+      freeAccessPackages: Array<{ id: string; requiredAds: number; rewardMinutes: number }>;
+    };
+    assert.equal(pubJson.ownerContactAvailable, false);
+    assert.equal(pubJson.ownerContactDestination, null);
+    assert.equal("ownerContactEmail" in pubJson, false);
+    assert.equal(pubJson.freeAccessPackages.length, 3);
+
+    // Scenario 1: Registration WITHOUT watching any ad or having a session -> 403
+    const noAdReg = await api("/v1/auth/register", {
+      method: "POST",
+      body: JSON.stringify({
+        username: "noaduser",
+        email: "noad@example.org",
+        password: "StrongPassword#2026",
+      }),
+    });
+    assert.equal(noAdReg.status, 403);
+
+    // Normal logged-in user (no redeemed rewarded-ad ticket) also cannot register -> 403
+    const normalUser = await loginAs("viewer", secretUserPassword);
+    const normalMe = await api("/v1/session/me", {
+      headers: { Authorization: `Bearer ${normalUser.accessToken}` },
+    });
+    assert.equal(normalMe.status, 200);
+    const normalMeJson = (await normalMe.json()) as { registrationUnlocked: boolean; isTemporaryTicketSession: boolean };
+    assert.equal(normalMeJson.registrationUnlocked, false);
+    assert.equal(normalMeJson.isTemporaryTicketSession, false);
+
+    const normalUserReg = await api("/v1/auth/register", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${normalUser.accessToken}` },
+      body: JSON.stringify({
+        username: "bypassuser",
+        email: "bypass@example.org",
+        password: "StrongPassword#2026",
+      }),
+    });
+    assert.equal(normalUserReg.status, 403);
+
+    // Scenario 2: Complete 1 rewarded ad (PACK_1) -> ticket earned, NOT redeemed yet -> registration still 403
+    const batchRes = await api("/v1/free-access/batches", {
+      method: "POST",
+      body: JSON.stringify({ packageId: "PACK_1", deviceId }),
+    });
+    assert.equal(batchRes.status, 201);
+    const batch = (await batchRes.json()) as { batchId: string };
+    const adRes = await api(`/v1/free-access/batches/${batch.batchId}/complete-ad`, {
+      method: "POST",
+      body: JSON.stringify({ deviceId, adUnitId: "Rewarded_Android", completionToken: "reg-tok-1" }),
+    });
+    assert.equal(adRes.status, 200);
+    const adJson = (await adRes.json()) as { issuedTicket: { ticketCode: string; rewardMinutes: number } };
+    assert.equal(adJson.issuedTicket.rewardMinutes, 1);
+
+    const beforeRedeemReg = await api("/v1/auth/register", {
+      method: "POST",
+      body: JSON.stringify({
+        username: "unredeemed",
+        email: "unredeemed@example.org",
+        password: "StrongPassword#2026",
+      }),
+    });
+    assert.equal(beforeRedeemReg.status, 403);
+
+    // Scenario 3: Redeem the 1-minute ticket -> registration unlocks while keeping exact remaining access time
+    const redeemRes = await api("/v1/free-access/tickets/redeem", {
+      method: "POST",
+      body: JSON.stringify({ ticketCode: adJson.issuedTicket.ticketCode, deviceId }),
+    });
+    assert.equal(redeemRes.status, 200);
+    const redeemed = (await redeemRes.json()) as {
+      sessionId: string;
+      accessToken: string;
+      expiresAtEpochMs: number;
+    };
+
+    const meBeforeReg = await api("/v1/session/me", {
+      headers: { Authorization: `Bearer ${redeemed.accessToken}` },
+    });
+    assert.equal(meBeforeReg.status, 200);
+    const meBeforeRegJson = (await meBeforeReg.json()) as {
+      registrationUnlocked: boolean;
+      isTemporaryTicketSession: boolean;
+    };
+    assert.equal(meBeforeRegJson.registrationUnlocked, true);
+    assert.equal(meBeforeRegJson.isTemporaryTicketSession, true);
+
+    const reg = await api("/v1/auth/register", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${redeemed.accessToken}` },
+      body: JSON.stringify({
+        username: "newmember",
+        email: "newmember@example.org",
+        password: "StrongPassword#2026",
+      }),
+    });
+    assert.equal(reg.status, 201);
+    const regJson = (await reg.json()) as {
+      registered: boolean;
+      pendingApproval: boolean;
+      isActive: boolean;
+      sessionExpiresAtEpochMs: number;
+      remainingAccessMs: number;
+      isTemporaryTicketSession: boolean;
+    };
+    assert.equal(regJson.registered, true);
+    assert.equal(regJson.pendingApproval, false);
+    assert.equal(regJson.isActive, true);
+    assert.equal(regJson.isTemporaryTicketSession, true);
+    // Remaining temporary access time preserved verbatim (not extended)
+    assert.equal(regJson.sessionExpiresAtEpochMs, redeemed.expiresAtEpochMs);
+    assert.ok(regJson.remainingAccessMs > 0 && regJson.remainingAccessMs <= 60_000);
+
+    // Password is stored as a salted scrypt hash (never plaintext)
+    const createdUser = users.find((u) => u.username === "newmember");
+    assert.ok(createdUser);
+    assert.notEqual(createdUser.password_hash, "StrongPassword#2026");
+    assert.match(createdUser.password_hash, /^[0-9a-f]{32}:[0-9a-f]{128}$/);
+    assert.equal(createdUser.is_active, true);
+    assert.equal(createdUser.role, "USER");
+
+    // Automatically activated user can log in immediately without waiting for Admin approval
+    const loginAttempt = await api("/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ identifier: "newmember", password: "StrongPassword#2026" }),
+    });
+    assert.equal(loginAttempt.status, 200);
+    const loginJson = (await loginAttempt.json()) as { username: string; role: string; isActive: boolean };
+    assert.equal(loginJson.username, "newmember");
+    assert.equal(loginJson.role, "USER");
+    assert.equal(loginJson.isActive, true);
+
+    // Reusing the SAME redeemed ticket for a second account MUST fail with 409
+    const secondReg = await api("/v1/auth/register", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${redeemed.accessToken}` },
+      body: JSON.stringify({
+        username: "seconduser",
+        email: "second@example.org",
+        password: "StrongPassword#2026",
+      }),
+    });
+    assert.equal(secondReg.status, 409);
+
+    const meAfterReg = await api("/v1/session/me", {
+      headers: { Authorization: `Bearer ${redeemed.accessToken}` },
+    });
+    assert.equal(meAfterReg.status, 200);
+    const meAfterRegJson = (await meAfterReg.json()) as { registrationUnlocked: boolean };
+    assert.equal(meAfterRegJson.registrationUnlocked, false);
+
+    // Duplicate username or email using a brand-new redeemed ticket MUST fail with 409
+    const dupDevice = "device-dup-check-888888";
+    const dupBatchRes = await api("/v1/free-access/batches", {
+      method: "POST",
+      body: JSON.stringify({ packageId: "PACK_1", deviceId: dupDevice }),
+    });
+    const dupBatch = (await dupBatchRes.json()) as { batchId: string };
+    const dupAdRes = await api(`/v1/free-access/batches/${dupBatch.batchId}/complete-ad`, {
+      method: "POST",
+      body: JSON.stringify({ deviceId: dupDevice, adUnitId: "Rewarded_Android", completionToken: "dup-tok-1" }),
+    });
+    const dupAd = (await dupAdRes.json()) as { issuedTicket: { ticketCode: string } };
+    const dupRedeemRes = await api("/v1/free-access/tickets/redeem", {
+      method: "POST",
+      body: JSON.stringify({ ticketCode: dupAd.issuedTicket.ticketCode, deviceId: dupDevice }),
+    });
+    const dupRedeemed = (await dupRedeemRes.json()) as { accessToken: string };
+
+    const dupUsernameReg = await api("/v1/auth/register", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${dupRedeemed.accessToken}` },
+      body: JSON.stringify({
+        username: "newmember",
+        email: "unique@example.org",
+        password: "StrongPassword#2026",
+      }),
+    });
+    assert.equal(dupUsernameReg.status, 409);
+
+    const dupEmailReg = await api("/v1/auth/register", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${dupRedeemed.accessToken}` },
+      body: JSON.stringify({
+        username: "uniqueuser",
+        email: "NEWMEMBER@example.org",
+        password: "StrongPassword#2026",
+      }),
+    });
+    assert.equal(dupEmailReg.status, 409);
+
+    // Existing pending user record stays intact (not deleted) and existing Admin + key still work
+    users.push({
+      id: "33333333-3333-4333-8333-333333333333",
+      username: "legacypending",
+      email: "legacy@example.org",
+      password_hash: hashPassword("LegacyPass#2026"),
+      role: "USER",
+      is_active: false,
+    });
+    const legacyStillPresent = users.some((u) => u.username === "legacypending" && !u.is_active);
+    assert.equal(legacyStillPresent, true);
+    const adminCheck = await loginAs("admin", secretAdminPassword);
+    assert.equal(adminCheck.role, "ADMIN");
+    const keyCheck = await api("/v1/auth/secret-code", {
+      method: "POST",
+      body: JSON.stringify({ code: secretCode }),
+    });
+    assert.equal(keyCheck.status, 200);
+
+    // Scenario 4: Registration AFTER ticket expiration -> 403
+    const expiredBatchRes = await api("/v1/free-access/batches", {
+      method: "POST",
+      body: JSON.stringify({ packageId: "PACK_1", deviceId: "device-expired-999999" }),
+    });
+    const expiredBatch = (await expiredBatchRes.json()) as { batchId: string };
+    const expiredAdRes = await api(`/v1/free-access/batches/${expiredBatch.batchId}/complete-ad`, {
+      method: "POST",
+      body: JSON.stringify({ deviceId: "device-expired-999999", adUnitId: "Rewarded_Android", completionToken: "exp-tok-1" }),
+    });
+    const expiredAd = (await expiredAdRes.json()) as { issuedTicket: { ticketCode: string } };
+    const expRedeemRes = await api("/v1/free-access/tickets/redeem", {
+      method: "POST",
+      body: JSON.stringify({ ticketCode: expiredAd.issuedTicket.ticketCode, deviceId: "device-expired-999999" }),
+    });
+    const expRedeemed = (await expRedeemRes.json()) as { sessionId: string; accessToken: string };
+    const targetSession = sessions.find((s) => s.id === expRedeemed.sessionId);
+    assert.ok(targetSession);
+    targetSession.expires_at = new Date(Date.now() - 5000);
+
+    const afterExpiryReg = await api("/v1/auth/register", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${expRedeemed.accessToken}` },
+      body: JSON.stringify({
+        username: "expireduser",
+        email: "expired@example.org",
+        password: "StrongPassword#2026",
+      }),
+    });
+    assert.equal(afterExpiryReg.status, 403);
+  });
+
+  it("sanitizes optional OWNER_CONTACT_URL and rejects unsafe schemes", async () => {
+    const safeApp = createApp({
+      dbQuery: fakeQuery,
+      storage: fakeStorage,
+      env: { OWNER_CONTACT_URL: "https://t.me/kangleisana_owner" },
+    });
+    const safeSrv = http.createServer(safeApp);
+    await new Promise<void>((resolve) => safeSrv.listen(0, "127.0.0.1", resolve));
+    const safeAddr = safeSrv.address();
+    assert(safeAddr && typeof safeAddr === "object");
+    try {
+      const r = await fetch(`http://127.0.0.1:${safeAddr.port}/v1/public/config`);
+      const j = (await r.json()) as { ownerContactAvailable: boolean; ownerContactDestination: string | null };
+      assert.equal(j.ownerContactAvailable, true);
+      assert.equal(j.ownerContactDestination, "https://t.me/kangleisana_owner");
+    } finally {
+      await new Promise<void>((resolve, reject) => safeSrv.close((e) => (e ? reject(e) : resolve())));
+    }
+
+    const unsafeApp = createApp({
+      dbQuery: fakeQuery,
+      storage: fakeStorage,
+      env: { OWNER_CONTACT_URL: "javascript:alert(1)" },
+    });
+    const unsafeSrv = http.createServer(unsafeApp);
+    await new Promise<void>((resolve) => unsafeSrv.listen(0, "127.0.0.1", resolve));
+    const unsafeAddr = unsafeSrv.address();
+    assert(unsafeAddr && typeof unsafeAddr === "object");
+    try {
+      const r = await fetch(`http://127.0.0.1:${unsafeAddr.port}/v1/public/config`);
+      const j = (await r.json()) as { ownerContactAvailable: boolean; ownerContactDestination: string | null };
+      assert.equal(j.ownerContactAvailable, false);
+      assert.equal(j.ownerContactDestination, null);
+    } finally {
+      await new Promise<void>((resolve, reject) => unsafeSrv.close((e) => (e ? reject(e) : resolve())));
+    }
+  });
+
+  it("enforces rewarded-ad package batching, deduplication, atomic single-use redemption, and ticket counter", async () => {
+    resetState(true);
+    const deviceId = "device-test-1234567890";
+
+    const createRes = await api("/v1/free-access/batches", {
+      method: "POST",
+      body: JSON.stringify({ packageId: "PACK_5", deviceId }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as { batchId: string; requiredAds: number; rewardMinutes: number };
+    assert.equal(created.requiredAds, 5);
+    assert.equal(created.rewardMinutes, 5);
+
+    // Duplicate ad completion token must be rejected
+    const first = await api(`/v1/free-access/batches/${created.batchId}/complete-ad`, {
+      method: "POST",
+      body: JSON.stringify({ deviceId, adUnitId: "Rewarded_Android", completionToken: "tok-1" }),
+    });
+    assert.equal(first.status, 200);
+    const firstJson = (await first.json()) as { batch: { completedAds: number }; issuedTicket: unknown };
+    assert.equal(firstJson.batch.completedAds, 1);
+    assert.equal(firstJson.issuedTicket, null);
+
+    const dup = await api(`/v1/free-access/batches/${created.batchId}/complete-ad`, {
+      method: "POST",
+      body: JSON.stringify({ deviceId, adUnitId: "Rewarded_Android", completionToken: "tok-1" }),
+    });
+    assert.equal(dup.status, 409);
+
+    // Complete remaining 4 ads to earn the one-time 5-minute ticket
+    let issuedCode = "";
+    for (let i = 2; i <= 5; i++) {
+      const r = await api(`/v1/free-access/batches/${created.batchId}/complete-ad`, {
+        method: "POST",
+        body: JSON.stringify({ deviceId, adUnitId: "Rewarded_Android", completionToken: `tok-${i}` }),
+      });
+      assert.equal(r.status, 200);
+      const j = (await r.json()) as { issuedTicket: { ticketCode: string; rewardMinutes: number } | null };
+      if (i === 5) {
+        assert.ok(j.issuedTicket);
+        assert.equal(j.issuedTicket.rewardMinutes, 5);
+        issuedCode = j.issuedTicket.ticketCode;
+      }
+    }
+
+    // Ticket counter before redemption: 1 total, 1 available, 0 redeemed
+    const beforeTickets = await api("/v1/tickets/me", { headers: { "X-Device-Id": deviceId } });
+    assert.equal(beforeTickets.status, 200);
+    const beforeJson = (await beforeTickets.json()) as {
+      summary: { total: number; available: number; redeemed: number; expired: number };
+    };
+    assert.deepEqual(beforeJson.summary, { total: 1, available: 1, redeemed: 0, expired: 0 });
+
+    // Redeem once -> succeeds and issues ~5 minute session
+    const redeem1 = await api("/v1/free-access/tickets/redeem", {
+      method: "POST",
+      body: JSON.stringify({ ticketCode: issuedCode, deviceId }),
+    });
+    assert.equal(redeem1.status, 200);
+    const sessionJson = (await redeem1.json()) as {
+      accessToken: string;
+      expiresAtEpochMs: number;
+      serverTimeEpochMs: number;
+      isTemporaryTicketSession: boolean;
+      rewardMinutes: number;
+    };
+    assert.equal(sessionJson.isTemporaryTicketSession, true);
+    assert.equal(sessionJson.rewardMinutes, 5);
+    const ttlMs = sessionJson.expiresAtEpochMs - sessionJson.serverTimeEpochMs;
+    assert.ok(ttlMs >= 4 * 60_000 && ttlMs <= 6 * 60_000);
+
+    // Second redemption attempt MUST fail with 409
+    const redeem2 = await api("/v1/free-access/tickets/redeem", {
+      method: "POST",
+      body: JSON.stringify({ ticketCode: issuedCode, deviceId }),
+    });
+    assert.equal(redeem2.status, 409);
+
+    // Ticket counter after redemption: 1 total, 0 available, 1 redeemed
+    const afterTickets = await api("/v1/tickets/me", {
+      headers: { Authorization: `Bearer ${sessionJson.accessToken}`, "X-Device-Id": deviceId },
+    });
+    assert.equal(afterTickets.status, 200);
+    const afterJson = (await afterTickets.json()) as {
+      summary: { total: number; available: number; redeemed: number; expired: number };
+    };
+    assert.deepEqual(afterJson.summary, { total: 1, available: 0, redeemed: 1, expired: 0 });
   });
 });

@@ -7,11 +7,15 @@ import com.kanglei.sana.ads.AdRewardOutcome
 import com.kanglei.sana.ads.UnityAdsManager
 import com.kanglei.sana.core.config.BackendConfig
 import com.kanglei.sana.core.config.ConfigReadiness
+import android.os.SystemClock
+import com.kanglei.sana.core.config.DeviceIdStore
 import com.kanglei.sana.core.config.HomeLayoutMode
 import com.kanglei.sana.core.config.HomePreferencesStore
+import com.kanglei.sana.core.security.AccessTimerClock
 import com.kanglei.sana.core.security.SavedPlaybackState
 import com.kanglei.sana.core.security.SecurePlaybackStateStore
 import com.kanglei.sana.core.security.StoredSession
+import com.kanglei.sana.core.security.TempAccessDeadline
 import com.kanglei.sana.data.local.BackendControlsEntity
 import com.kanglei.sana.data.local.CachedVideoEntity
 import com.kanglei.sana.data.local.SavedVideoEntity
@@ -19,12 +23,20 @@ import com.kanglei.sana.data.local.WatchedHistoryEntity
 import com.kanglei.sana.data.remote.AdminOverviewResponse
 import com.kanglei.sana.data.remote.AdminUserDto
 import com.kanglei.sana.data.remote.BackendControlsDto
+import com.kanglei.sana.data.remote.IssuedTicketDto
+import com.kanglei.sana.data.remote.PublicConfigResponse
+import com.kanglei.sana.data.remote.TicketBatchDto
+import com.kanglei.sana.data.remote.TicketRecordDto
+import com.kanglei.sana.data.remote.TicketSummaryDto
 import com.kanglei.sana.data.repository.KangleiSanaRepository
 import com.kanglei.sana.data.repository.RepoResult
 import com.kanglei.sana.data.repository.StreamUrlTicket
+import com.kanglei.sana.player.MediaKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -42,8 +54,11 @@ import java.util.concurrent.atomic.AtomicReference
 enum class AppRoute {
     HOME,
     FEED,
+    IMAGE_VIEWER,
     HISTORY,
     SAVED,
+    TICKETS,
+    REGISTER,
     ADMIN,
     SYSTEM
 }
@@ -87,6 +102,7 @@ data class MainUiState(
     val currentRoute: AppRoute = AppRoute.HOME,
     val routeStack: List<AppRoute> = listOf(AppRoute.HOME),
     val feedStartIndex: Int = 0,
+    val imageViewerStartIndex: Int = 0,
     val pendingFeedRestore: PlaybackRestoreTarget? = null,
     val savingProgress: Map<String, Float> = emptyMap(),
     val rewardToken: String? = null,
@@ -96,20 +112,41 @@ data class MainUiState(
     val adminOverview: AdminOverviewResponse? = null,
     val adminUsers: List<AdminUserDto> = emptyList(),
     val adminLoading: Boolean = false,
-    val configReadiness: ConfigReadiness = BackendConfig.readiness()
-)
+    val configReadiness: ConfigReadiness = BackendConfig.readiness(),
+    val publicConfig: PublicConfigResponse? = null,
+    val registerLoading: Boolean = false,
+    val registerStatus: String? = null,
+    val registerError: String? = null,
+    val activeBatch: TicketBatchDto? = null,
+    val latestIssuedTicket: IssuedTicketDto? = null,
+    val ticketSummary: TicketSummaryDto = TicketSummaryDto(),
+    val ticketHistory: List<TicketRecordDto> = emptyList(),
+    val freeAccessLoading: Boolean = false,
+    val freeAccessStatus: String? = null,
+    val freeAccessError: String? = null,
+    val isTemporarySession: Boolean = false,
+    val tempAccessRemainingMs: Long = 0L,
+    val canCreateAccount: Boolean = false
+) {
+    val resolvedOwnerContactDestination: String?
+        get() = publicConfig?.ownerContactDestination?.takeIf { it.isNotBlank() }
+}
 
 class MainViewModel(
     val repository: KangleiSanaRepository,
     val adsManager: UnityAdsManager,
     private val playbackStateStore: SecurePlaybackStateStore? = null,
-    private val homePreferencesStore: HomePreferencesStore? = null
+    private val homePreferencesStore: HomePreferencesStore? = null,
+    private val deviceIdStore: DeviceIdStore? = null
 ) : ViewModel() {
 
     // Dedicated non-cancellable scope so state flushes during onPause/onStop finish cleanly
     private val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val snapshotMutex = Mutex()
     private val pendingSnapshot = AtomicReference<SavedPlaybackState?>(null)
+    private var tempTimerJob: Job? = null
+    @Volatile
+    private var activeTempDeadline: TempAccessDeadline? = null
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -193,12 +230,265 @@ class MainViewModel(
                     configReadiness = BackendConfig.readiness()
                 )
             }
+            refreshPublicConfig()
+            refreshTickets()
         }
+    }
+
+    private suspend fun getDeviceId(): String? = runCatching {
+        deviceIdStore?.getOrCreateDeviceId()
+    }.getOrNull()
+
+    fun refreshPublicConfig() {
+        if (!repository.isBackendConfigured) return
+        viewModelScope.launch {
+            when (val res = repository.fetchPublicConfig()) {
+                is RepoResult.Success -> _uiState.update { it.copy(publicConfig = res.data) }
+                is RepoResult.Failure -> Unit
+            }
+        }
+    }
+
+    fun refreshTickets() {
+        if (!repository.isBackendConfigured) return
+        viewModelScope.launch {
+            val deviceId = getDeviceId() ?: return@launch
+            when (val res = repository.fetchMyTickets(deviceId)) {
+                is RepoResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            ticketSummary = res.data.summary,
+                            ticketHistory = res.data.tickets
+                        )
+                    }
+                }
+                is RepoResult.Failure -> Unit
+            }
+        }
+    }
+
+    fun registerAccount(username: String, email: String, password: String, confirmPassword: String) {
+        val current = _uiState.value
+        if (current.session == null || !current.isTemporarySession || !current.canCreateAccount || current.tempAccessRemainingMs <= 0L) {
+            _uiState.update {
+                it.copy(
+                    registerError = "Watch a completed rewarded ad and redeem your access ticket before creating an account.",
+                    registerStatus = null
+                )
+            }
+            return
+        }
+        if (username.trim().length < 3) {
+            _uiState.update { it.copy(registerError = "Username must be at least 3 characters.", registerStatus = null) }
+            return
+        }
+        if (!email.contains("@") || !email.contains(".")) {
+            _uiState.update { it.copy(registerError = "Enter a valid email address.", registerStatus = null) }
+            return
+        }
+        if (password.length < 8) {
+            _uiState.update { it.copy(registerError = "Password must be at least 8 characters.", registerStatus = null) }
+            return
+        }
+        if (password != confirmPassword) {
+            _uiState.update { it.copy(registerError = "Passwords do not match.", registerStatus = null) }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(registerLoading = true, registerError = null, registerStatus = null) }
+            when (val res = repository.registerAccount(username, email, password)) {
+                is RepoResult.Success -> {
+                    // Single-use ticket claimed for this account; keep activeTempDeadline untouched
+                    // so the remaining temporary access time is preserved verbatim without extending it.
+                    _uiState.update {
+                        it.copy(
+                            registerLoading = false,
+                            registerStatus = res.data.message,
+                            registerError = null,
+                            canCreateAccount = false
+                        )
+                    }
+                    if (res.data.remainingAccessMs <= 0L) {
+                        lockForReauthentication(reason = "Temporary FREE access ticket expired. Your new account is active — log in with your username and password.")
+                    }
+                }
+                is RepoResult.Failure -> {
+                    if (res.requiresReauth) {
+                        lockForReauthentication(reason = res.message)
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                registerLoading = false,
+                                registerError = res.message,
+                                registerStatus = null
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearRegistrationFeedback() {
+        _uiState.update { it.copy(registerError = null, registerStatus = null) }
+    }
+
+    fun startFreeAccessBatch(packageId: String) {
+        if (!repository.isBackendConfigured) {
+            _uiState.update { it.copy(freeAccessError = "BGMCloud backend URL is not configured.") }
+            return
+        }
+        viewModelScope.launch {
+            val deviceId = getDeviceId()
+            if (deviceId.isNullOrBlank()) {
+                _uiState.update { it.copy(freeAccessError = "Unable to initialize device identifier.") }
+                return@launch
+            }
+            _uiState.update {
+                it.copy(
+                    freeAccessLoading = true,
+                    freeAccessError = null,
+                    freeAccessStatus = null,
+                    latestIssuedTicket = null
+                )
+            }
+            when (val res = repository.createFreeAccessBatch(packageId, deviceId)) {
+                is RepoResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            freeAccessLoading = false,
+                            activeBatch = res.data,
+                            freeAccessStatus = "Package selected: ${res.data.requiredAds} completed ad(s) = ${res.data.rewardMinutes} min access."
+                        )
+                    }
+                }
+                is RepoResult.Failure -> {
+                    _uiState.update { it.copy(freeAccessLoading = false, freeAccessError = res.message) }
+                }
+            }
+        }
+    }
+
+    fun handleFreeAccessAdOutcome(outcome: AdRewardOutcome) {
+        val batch = _uiState.value.activeBatch
+        when (outcome) {
+            is AdRewardOutcome.SkippedOrFailed -> {
+                _uiState.update {
+                    it.copy(
+                        freeAccessError = outcome.reason,
+                        freeAccessStatus = "Incomplete or unavailable ads never count toward tickets."
+                    )
+                }
+            }
+            is AdRewardOutcome.VerifiedCompletion -> {
+                if (batch == null) {
+                    _uiState.update { it.copy(freeAccessError = "Select a FREE access package first.") }
+                    return
+                }
+                viewModelScope.launch {
+                    val deviceId = getDeviceId() ?: return@launch
+                    _uiState.update { it.copy(freeAccessLoading = true, freeAccessError = null) }
+                    when (
+                        val res = repository.completeFreeAccessAd(
+                            batchId = batch.batchId,
+                            deviceId = deviceId,
+                            adUnitId = outcome.adUnitId,
+                            completionToken = outcome.completionToken
+                        )
+                    ) {
+                        is RepoResult.Success -> {
+                            val ticket = res.data.issuedTicket
+                            _uiState.update {
+                                it.copy(
+                                    freeAccessLoading = false,
+                                    activeBatch = if (ticket != null) null else res.data.batch,
+                                    latestIssuedTicket = ticket,
+                                    freeAccessStatus = if (ticket != null) {
+                                        "Ticket earned (${ticket.rewardMinutes} min). Tap Redeem to enter."
+                                    } else {
+                                        "Progress: ${res.data.batch.completedAds}/${res.data.batch.requiredAds} completed."
+                                    }
+                                )
+                            }
+                            refreshTickets()
+                        }
+                        is RepoResult.Failure -> {
+                            _uiState.update { it.copy(freeAccessLoading = false, freeAccessError = res.message) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun redeemTicketCode(ticketCode: String) {
+        val clean = ticketCode.trim().uppercase()
+        if (clean.isBlank()) {
+            _uiState.update { it.copy(freeAccessError = "Enter a valid ticket code.") }
+            return
+        }
+        viewModelScope.launch {
+            val deviceId = getDeviceId() ?: return@launch
+            _uiState.update { it.copy(freeAccessLoading = true, freeAccessError = null) }
+            when (val res = repository.redeemAccessTicket(clean, deviceId)) {
+                is RepoResult.Success -> {
+                    val redeemed = res.data
+                    val deadline = AccessTimerClock.createDeadline(
+                        expiresAtEpochMs = redeemed.session.expiresAtEpochMs,
+                        serverTimeEpochMs = redeemed.serverTimeEpochMs,
+                        rewardMinutes = redeemed.rewardMinutes,
+                        nowElapsedRealtimeMs = SystemClock.elapsedRealtime()
+                    )
+                    startTempAccessCountdown(deadline)
+                    _uiState.update {
+                        it.copy(
+                            freeAccessLoading = false,
+                            freeAccessStatus = null,
+                            freeAccessError = null,
+                            latestIssuedTicket = null,
+                            isTemporarySession = true,
+                            tempAccessRemainingMs = deadline.remainingMs(),
+                            canCreateAccount = true,
+                            registerError = null,
+                            registerStatus = null
+                        )
+                    }
+                    onAuthenticated(redeemed.session)
+                    refreshTickets()
+                }
+                is RepoResult.Failure -> {
+                    _uiState.update { it.copy(freeAccessLoading = false, freeAccessError = res.message) }
+                }
+            }
+        }
+    }
+
+    private fun startTempAccessCountdown(deadline: TempAccessDeadline) {
+        tempTimerJob?.cancel()
+        activeTempDeadline = deadline
+        tempTimerJob = viewModelScope.launch {
+            while (true) {
+                val rem = deadline.remainingMs(SystemClock.elapsedRealtime())
+                _uiState.update { it.copy(tempAccessRemainingMs = rem, isTemporarySession = true) }
+                if (rem <= 0L) {
+                    activeTempDeadline = null
+                    lockForReauthentication(reason = "Temporary FREE access ticket expired. Redeem another ticket or sign in.")
+                    break
+                }
+                delay(1_000L)
+            }
+        }
+    }
+
+    private fun stopTempAccessCountdown() {
+        tempTimerJob?.cancel()
+        tempTimerJob = null
+        activeTempDeadline = null
     }
 
     fun loginWithCredentials(identifier: String, password: String) {
         viewModelScope.launch {
-            _uiState.update { it.copy(authLoading = true, authError = null) }
+            _uiState.update { it.copy(authLoading = true, authError = null, canCreateAccount = false, isTemporarySession = false) }
             when (val result = repository.login(identifier, password)) {
                 is RepoResult.Success -> onAuthenticated(result.data)
                 is RepoResult.Failure -> {
@@ -210,7 +500,7 @@ class MainViewModel(
 
     fun loginWithSecretCode(code: String) {
         viewModelScope.launch {
-            _uiState.update { it.copy(authLoading = true, authError = null) }
+            _uiState.update { it.copy(authLoading = true, authError = null, canCreateAccount = false, isTemporarySession = false) }
             when (val result = repository.loginWithSecretCode(code)) {
                 is RepoResult.Success -> onAuthenticated(result.data)
                 is RepoResult.Failure -> {
@@ -239,6 +529,7 @@ class MainViewModel(
                 )
             }
             refreshCatalog()
+            refreshTickets()
             return
         }
 
@@ -247,12 +538,16 @@ class MainViewModel(
             .takeIf { it in validRouteNames }
             ?.let { AppRoute.valueOf(it) }
             ?: AppRoute.HOME
-        val safeRoute = if (parsedRoute == AppRoute.ADMIN && !session.isAdmin) AppRoute.HOME else parsedRoute
+        val safeRoute = when {
+            parsedRoute == AppRoute.ADMIN && !session.isAdmin -> AppRoute.HOME
+            parsedRoute == AppRoute.REGISTER && !_uiState.value.canCreateAccount -> AppRoute.HOME
+            else -> parsedRoute
+        }
 
         val parsedStack = saved.routeStack
             .filter { it in validRouteNames }
             .map { AppRoute.valueOf(it) }
-            .filter { it != AppRoute.ADMIN || session.isAdmin }
+            .filter { (it != AppRoute.ADMIN || session.isAdmin) && (it != AppRoute.REGISTER || _uiState.value.canCreateAccount) }
             .ifEmpty { listOf(AppRoute.HOME) }
 
         val targetVideoId = saved.videoId
@@ -394,6 +689,7 @@ class MainViewModel(
             cachedRestoreState = snapshot
             persistSnapshotAsync(snapshot)
         }
+        stopTempAccessCountdown()
         // Always drop UI session & active player immediately so return frame is AuthScreen
         _uiState.update {
             it.copy(
@@ -403,7 +699,10 @@ class MainViewModel(
                 activePlayer = null,
                 streamUrlCache = emptyMap(),
                 rewardToken = null,
-                pendingFeedRestore = null
+                pendingFeedRestore = null,
+                isTemporarySession = false,
+                tempAccessRemainingMs = 0L,
+                canCreateAccount = false
             )
         }
         if (hadSession) {
@@ -559,6 +858,9 @@ class MainViewModel(
         if (route == AppRoute.ADMIN && _uiState.value.session?.isAdmin == true) {
             refreshAdminData()
         }
+        if (route == AppRoute.TICKETS) {
+            refreshTickets()
+        }
     }
 
     fun navigateBack(): Boolean {
@@ -637,6 +939,33 @@ class MainViewModel(
         }
         persistPlaybackStateNow()
     }
+
+    /**
+     * Routes image items strictly to ImageViewerScreen and video items strictly to FeedScreen.
+     * Images are never passed into ExoPlayer.
+     */
+    fun openMediaItem(item: CachedVideoEntity, allCatalog: List<CachedVideoEntity>) {
+        if (repository.getMediaKindFor(item) == MediaKind.IMAGE) {
+            val images = allCatalog.filter { repository.getMediaKindFor(it) == MediaKind.IMAGE }
+            val imageIdx = images.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+            _uiState.update {
+                it.copy(
+                    imageViewerStartIndex = imageIdx,
+                    currentRoute = AppRoute.IMAGE_VIEWER,
+                    routeStack = it.routeStack.filterNot { r -> r == AppRoute.IMAGE_VIEWER } + AppRoute.IMAGE_VIEWER,
+                    pendingFeedRestore = null
+                )
+            }
+            persistPlaybackStateNow()
+        } else {
+            val videos = allCatalog.filter { it.available && repository.getMediaKindFor(it) == MediaKind.VIDEO }
+            val videoIdx = videos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+            openFeedAt(videoIdx)
+        }
+    }
+
+    fun isImageItem(item: CachedVideoEntity): Boolean =
+        repository.getMediaKindFor(item) == MediaKind.IMAGE
 
     fun refreshCatalog(preserveBanner: Boolean = false) {
         viewModelScope.launch {
@@ -959,11 +1288,18 @@ class MainViewModel(
         private val repository: KangleiSanaRepository,
         private val adsManager: UnityAdsManager,
         private val playbackStateStore: SecurePlaybackStateStore? = null,
-        private val homePreferencesStore: HomePreferencesStore? = null
+        private val homePreferencesStore: HomePreferencesStore? = null,
+        private val deviceIdStore: DeviceIdStore? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return MainViewModel(repository, adsManager, playbackStateStore, homePreferencesStore) as T
+            return MainViewModel(
+                repository = repository,
+                adsManager = adsManager,
+                playbackStateStore = playbackStateStore,
+                homePreferencesStore = homePreferencesStore,
+                deviceIdStore = deviceIdStore
+            ) as T
         }
     }
 }

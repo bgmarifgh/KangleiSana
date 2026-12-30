@@ -149,7 +149,7 @@ export function clampPresignTtl(seconds: number): number {
   return Math.min(3600, Math.max(60, Math.floor(seconds)));
 }
 
-const EXTENSION_MIME_MAP: Record<string, string> = {
+const VIDEO_EXTENSION_MIME_MAP: Record<string, string> = {
   mp4: "video/mp4",
   m4v: "video/mp4",
   mov: "video/quicktime",
@@ -163,13 +163,30 @@ const EXTENSION_MIME_MAP: Record<string, string> = {
   mpeg: "video/mpeg",
 };
 
+const IMAGE_EXTENSION_MIME_MAP: Record<string, string> = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  gif: "image/gif",
+  bmp: "image/bmp",
+  heic: "image/heic",
+  heif: "image/heif",
+  avif: "image/avif",
+};
+
+export type MediaKind = "VIDEO" | "IMAGE";
+
 /**
- * Infers a reliable video MIME type from S3 Content-Type metadata or object key extension.
- * Returns null for extensionless / application/octet-stream objects so clients use byte sniffing.
+ * Infers a reliable media MIME type (video or image) from S3 Content-Type metadata or object key extension.
+ * Returns null for extensionless / application/octet-stream objects so clients probe or sniff bytes.
  */
-export function inferVideoMimeType(objectKey: string, headerContentType?: string | null): string | null {
+export function inferMediaMimeType(objectKey: string, headerContentType?: string | null): string | null {
   const cleanHeader = headerContentType?.split(";")[0]?.trim().toLowerCase() ?? "";
-  if (cleanHeader.startsWith("video/") && cleanHeader !== "video/octet-stream") {
+  if (
+    (cleanHeader.startsWith("video/") && cleanHeader !== "video/octet-stream") ||
+    (cleanHeader.startsWith("image/") && cleanHeader !== "image/octet-stream")
+  ) {
     return cleanHeader;
   }
   const cleanKey = objectKey.split("?")[0].trim().toLowerCase();
@@ -177,7 +194,27 @@ export function inferVideoMimeType(objectKey: string, headerContentType?: string
   const dot = fileName.lastIndexOf(".");
   if (dot >= 0 && dot < fileName.length - 1) {
     const ext = fileName.slice(dot + 1);
-    return EXTENSION_MIME_MAP[ext] ?? null;
+    return VIDEO_EXTENSION_MIME_MAP[ext] ?? IMAGE_EXTENSION_MIME_MAP[ext] ?? null;
+  }
+  return null;
+}
+
+export function classifyMediaKind(objectKey: string, headerContentType?: string | null): MediaKind {
+  const mime = inferMediaMimeType(objectKey, headerContentType);
+  if (mime && mime.startsWith("image/")) {
+    return "IMAGE";
+  }
+  return "VIDEO";
+}
+
+/**
+ * Infers a reliable video MIME type from S3 Content-Type metadata or object key extension.
+ * Returns null for extensionless / application/octet-stream objects so clients use byte sniffing.
+ */
+export function inferVideoMimeType(objectKey: string, headerContentType?: string | null): string | null {
+  const mime = inferMediaMimeType(objectKey, headerContentType);
+  if (mime && (mime.startsWith("video/") || mime === "application/x-mpegURL")) {
+    return mime;
   }
   return null;
 }

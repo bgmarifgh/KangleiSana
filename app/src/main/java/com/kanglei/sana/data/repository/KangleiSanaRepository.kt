@@ -15,18 +15,31 @@ import com.kanglei.sana.data.remote.AdminUserDto
 import com.kanglei.sana.data.remote.AuthResponse
 import com.kanglei.sana.data.remote.BackendControlsDto
 import com.kanglei.sana.data.remote.BgmCloudApiService
+import com.kanglei.sana.data.remote.CompleteAdRequest
+import com.kanglei.sana.data.remote.CompleteAdResponse
+import com.kanglei.sana.data.remote.CreateBatchRequest
 import com.kanglei.sana.data.remote.LoginRequest
 import com.kanglei.sana.data.remote.OfflineAuthorizeRequest
+import com.kanglei.sana.data.remote.PublicConfigResponse
+import com.kanglei.sana.data.remote.RedeemTicketRequest
 import com.kanglei.sana.data.remote.RefreshRequest
+import com.kanglei.sana.data.remote.RegisterRequest
+import com.kanglei.sana.data.remote.RegisterResponse
 import com.kanglei.sana.data.remote.RewardVerifyRequest
 import com.kanglei.sana.data.remote.SecretCodeRequest
+import com.kanglei.sana.data.remote.TicketBatchDto
+import com.kanglei.sana.data.remote.TicketsMeResponse
 import com.kanglei.sana.data.remote.UserStatusUpdateRequest
 import com.kanglei.sana.data.remote.VisibilityUpdateRequest
 import com.kanglei.sana.data.remote.WatchedUpdateRequest
+import com.kanglei.sana.player.MediaKind
+import com.kanglei.sana.player.MediaTypeDetector
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 import retrofit2.HttpException
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 enum class VideoStateFlag {
     STREAMING,
@@ -64,6 +77,7 @@ data class StreamUrlTicket(
     val expiresAtEpochMs: Long,
     val storageProject: String,
     val contentType: String? = null,
+    val mediaKind: String? = null,
     val sizeBytes: Long? = null
 ) {
     fun isUsable(nowEpochMs: Long = System.currentTimeMillis()): Boolean {
@@ -72,6 +86,13 @@ data class StreamUrlTicket(
         return nowEpochMs < (expiresAtEpochMs - 60_000L)
     }
 }
+
+data class RedeemedTicketSession(
+    val session: StoredSession,
+    val serverTimeEpochMs: Long,
+    val rewardMinutes: Int,
+    val redeemedTicketId: String
+)
 
 sealed interface RepoResult<out T> {
     data class Success<T>(val data: T) : RepoResult<T>
@@ -92,9 +113,22 @@ class KangleiSanaRepository(
     private val watchedDao = database.watchedHistoryDao()
     private val savedDao = database.savedVideosDao()
     private val controlsDao = database.controlsDao()
+    // In-memory cache keeping Room schema version = 1 intact while classifying extensionless objects accurately
+    private val mediaMimeCache = ConcurrentHashMap<String, Pair<String?, String?>>()
 
     val isBackendConfigured: Boolean
         get() = apiService != null && BackendConfig.isBackendConfigured()
+
+    fun getMediaKindFor(video: CachedVideoEntity): MediaKind {
+        val meta = mediaMimeCache[video.id]
+        return MediaTypeDetector.detectKind(
+            objectKey = video.objectKey,
+            contentType = meta?.first,
+            serverMediaKind = meta?.second
+        )
+    }
+
+    fun getCachedContentType(videoId: String): String? = mediaMimeCache[videoId]?.first
 
     fun observeCatalog(bucket: String? = null, query: String = ""): Flow<List<CachedVideoEntity>> =
         catalogDao.observeFiltered(bucket = bucket, query = query.trim())
@@ -207,6 +241,9 @@ class KangleiSanaRepository(
             )
             val now = System.currentTimeMillis()
             val entities = response.items.map { item ->
+                if (!item.contentType.isNullOrBlank() || !item.mediaKind.isNullOrBlank()) {
+                    mediaMimeCache[item.id] = item.contentType to item.mediaKind
+                }
                 CachedVideoEntity(
                     id = item.id,
                     title = item.title,
@@ -238,11 +275,15 @@ class KangleiSanaRepository(
         val api = apiService ?: return unconfiguredFailure()
         return executeApiCall {
             val res = api.requestStreamUrl(videoId)
+            if (!res.contentType.isNullOrBlank() || !res.mediaKind.isNullOrBlank()) {
+                mediaMimeCache[videoId] = res.contentType to res.mediaKind
+            }
             StreamUrlTicket(
                 signedUrl = res.signedUrl,
                 expiresAtEpochMs = res.expiresAtEpochMs,
                 storageProject = res.storageProject,
                 contentType = res.contentType,
+                mediaKind = res.mediaKind,
                 sizeBytes = res.sizeBytes
             )
         }
@@ -412,6 +453,75 @@ class KangleiSanaRepository(
         return executeApiCall { api.revokeSession(sessionId) }
     }
 
+    suspend fun fetchPublicConfig(): RepoResult<PublicConfigResponse> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall { api.getPublicConfig() }
+    }
+
+    suspend fun registerAccount(username: String, email: String, password: String): RepoResult<RegisterResponse> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall {
+            api.register(RegisterRequest(username.trim(), email.trim(), password))
+        }
+    }
+
+    suspend fun createFreeAccessBatch(packageId: String, deviceId: String): RepoResult<TicketBatchDto> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall {
+            api.createFreeAccessBatch(CreateBatchRequest(packageId = packageId, deviceId = deviceId))
+        }
+    }
+
+    suspend fun completeFreeAccessAd(
+        batchId: String,
+        deviceId: String,
+        adUnitId: String,
+        completionToken: String
+    ): RepoResult<CompleteAdResponse> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall {
+            api.completeFreeAccessAd(
+                batchId = batchId,
+                request = CompleteAdRequest(
+                    deviceId = deviceId,
+                    adUnitId = adUnitId,
+                    completionToken = completionToken
+                )
+            )
+        }
+    }
+
+    suspend fun redeemAccessTicket(ticketCode: String, deviceId: String): RepoResult<RedeemedTicketSession> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall {
+            val res = api.redeemFreeAccessTicket(
+                RedeemTicketRequest(ticketCode = ticketCode.trim().uppercase(), deviceId = deviceId)
+            )
+            val session = StoredSession(
+                sessionId = res.sessionId,
+                accessToken = res.accessToken,
+                refreshToken = res.refreshToken,
+                userId = res.userId,
+                username = res.username,
+                role = res.role,
+                isActive = res.isActive,
+                expiresAtEpochMs = res.expiresAtEpochMs
+            )
+            sessionStore.save(session)
+            RedeemedTicketSession(
+                session = session,
+                serverTimeEpochMs = if (res.serverTimeEpochMs > 0L) res.serverTimeEpochMs else System.currentTimeMillis(),
+                rewardMinutes = res.rewardMinutes,
+                redeemedTicketId = res.redeemedTicketId
+            )
+        }
+    }
+
+    suspend fun fetchMyTickets(deviceId: String): RepoResult<TicketsMeResponse> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall { api.getMyTickets(deviceId = deviceId) }
+    }
+
     private suspend fun persistAuth(res: AuthResponse): StoredSession {
         val session = StoredSession(
             sessionId = res.sessionId,
@@ -459,15 +569,21 @@ class KangleiSanaRepository(
         } catch (e: RevokedSessionException) {
             RepoResult.Failure(e.message ?: "Access revoked.", requiresReauth = true)
         } catch (e: HttpException) {
+            val backendMsg = runCatching {
+                val raw = e.response()?.errorBody()?.string().orEmpty()
+                JSONObject(raw).optString("error").takeIf { it.isNotBlank() }
+            }.getOrNull()
             when (e.code()) {
                 401 -> {
                     sessionStore.clear()
                     RepoResult.Failure("Session expired or revoked.", requiresReauth = true)
                 }
-                403 -> RepoResult.Failure("Access denied by BGMCloud policy (HTTP 403).")
-                404 -> RepoResult.Failure("Requested item is unavailable (HTTP 404).")
-                423 -> RepoResult.Failure("Feature disabled by administrator (HTTP 423).")
-                else -> RepoResult.Failure("Backend error (HTTP ${e.code()}).")
+                403 -> RepoResult.Failure(backendMsg ?: "Access denied by BGMCloud policy (HTTP 403).")
+                404 -> RepoResult.Failure(backendMsg ?: "Requested item is unavailable (HTTP 404).")
+                409 -> RepoResult.Failure(backendMsg ?: "Request conflicted with current state (HTTP 409).")
+                410 -> RepoResult.Failure(backendMsg ?: "Requested ticket has expired (HTTP 410).")
+                423 -> RepoResult.Failure(backendMsg ?: "Feature disabled by administrator (HTTP 423).")
+                else -> RepoResult.Failure(backendMsg ?: "Backend error (HTTP ${e.code()}).")
             }
         } catch (e: IOException) {
             RepoResult.Failure("Cannot reach BGMCloud backend. Verify HTTPS URL and network.")

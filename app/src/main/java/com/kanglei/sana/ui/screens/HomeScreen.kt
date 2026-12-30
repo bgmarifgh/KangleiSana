@@ -60,6 +60,21 @@ import com.kanglei.sana.core.config.BackendConfig
 import com.kanglei.sana.core.config.HomeLayoutMode
 import com.kanglei.sana.data.local.BackendControlsEntity
 import com.kanglei.sana.data.local.CachedVideoEntity
+import android.graphics.Bitmap
+import androidx.compose.foundation.Image
+import androidx.compose.material.icons.filled.ConfirmationNumber
+import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.Image as ImageIcon
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.SubcomposeAsyncImage
+import com.kanglei.sana.core.security.AccessTimerClock
+import com.kanglei.sana.data.repository.StreamUrlTicket
+import com.kanglei.sana.player.MediaThumbnailLoader
 import com.kanglei.sana.ui.components.CrimsonActionButton
 import com.kanglei.sana.ui.components.FilterTabButton
 import com.kanglei.sana.ui.components.StateChip
@@ -98,6 +113,16 @@ fun HomeScreen(
     onLoadMore: () -> Unit = {},
     onRefresh: () -> Unit,
     onOpenFeedAt: (Int) -> Unit,
+    onOpenMediaItem: ((CachedVideoEntity) -> Unit)? = null,
+    isImageItem: (CachedVideoEntity) -> Boolean = { false },
+    thumbnailLoader: MediaThumbnailLoader? = null,
+    resolveStreamTicket: (suspend (String, Boolean) -> StreamUrlTicket?)? = null,
+    savedTicketsCount: Int = 0,
+    isTemporarySession: Boolean = false,
+    tempAccessRemainingMs: Long = 0L,
+    canCreateAccount: Boolean = false,
+    onOpenCreateAccount: () -> Unit = {},
+    onOpenTickets: () -> Unit = {},
     onSaveVideo: (CachedVideoEntity) -> Unit,
     onDismissBanner: () -> Unit
 ) {
@@ -296,6 +321,101 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (isTemporarySession && tempAccessRemainingMs > 0L) {
+                    Text(
+                        text = "TIME ${AccessTimerClock.formatCountdown(tempAccessRemainingMs)}",
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 9.sp,
+                        color = PureBlack,
+                        modifier = Modifier
+                            .background(CrimsonDeep)
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                            .testTag("home_temp_timer_badge")
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .border(1.dp, CrimsonDeep)
+                        .clickable(onClick = onOpenTickets)
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                        .testTag("home_saved_tickets_chip"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ConfirmationNumber,
+                        contentDescription = stringResource(R.string.cd_open_tickets),
+                        tint = CrimsonDeep,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                        text = "Saved Tickets: $savedTicketsCount",
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 9.sp,
+                        color = CrimsonDeep
+                    )
+                }
+            }
+        }
+
+        // Unlocked Create Account prompt shown strictly after redeeming a rewarded-ad ticket
+        if (canCreateAccount && isTemporarySession && tempAccessRemainingMs > 0L) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .minimumInteractiveComponentSize()
+                    .background(CrimsonDeep)
+                    .clickable(onClick = onOpenCreateAccount)
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .testTag("home_create_account_button"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PersonAdd,
+                        contentDescription = stringResource(R.string.action_create_account),
+                        tint = PureBlack,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "CREATE ACCOUNT UNLOCKED",
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        letterSpacing = 1.sp,
+                        color = PureBlack
+                    )
+                }
+                Text(
+                    text = "TIME ${AccessTimerClock.formatCountdown(tempAccessRemainingMs)}",
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                    color = PureBlack
+                )
+            }
+        }
+
+        // Layout switcher row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.End
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 LayoutToggleButton(
                     label = "GRID",
                     icon = Icons.Default.GridView,
@@ -366,14 +486,20 @@ fun HomeScreen(
                     modifier = Modifier.testTag("home_grid_view")
                 ) {
                     gridItemsIndexed(catalog, key = { _, item -> item.id }) { index, video ->
+                        val isImg = isImageItem(video)
                         VideoPreviewGridCard(
                             video = video,
+                            isImage = isImg,
                             isWatched = video.id in watchedIds,
                             isSaved = video.id in savedIds,
                             savingProgress = savingProgress[video.id],
                             offlineSaveEnabled = controls.offlineSaveEnabled,
                             streamingEnabled = controls.streamingEnabled,
-                            onPlay = { onOpenFeedAt(index) },
+                            thumbnailLoader = thumbnailLoader,
+                            resolveStreamTicket = resolveStreamTicket,
+                            onPlay = {
+                                if (onOpenMediaItem != null) onOpenMediaItem(video) else onOpenFeedAt(index)
+                            },
                             onSave = { onSaveVideo(video) }
                         )
                     }
@@ -391,12 +517,15 @@ fun HomeScreen(
                         val progress = savingProgress[video.id]
                         VideoCatalogueRow(
                             video = video,
+                            isImage = isImageItem(video),
                             isWatched = isWatched,
                             isSaved = isSaved,
                             savingProgress = progress,
                             offlineSaveEnabled = controls.offlineSaveEnabled,
                             streamingEnabled = controls.streamingEnabled,
-                            onPlay = { onOpenFeedAt(index) },
+                            onPlay = {
+                                if (onOpenMediaItem != null) onOpenMediaItem(video) else onOpenFeedAt(index)
+                            },
                             onSave = { onSaveVideo(video) }
                         )
                     }
@@ -482,16 +611,43 @@ private fun shortBucketLabel(storageProject: String): String {
 @Composable
 private fun VideoPreviewGridCard(
     video: CachedVideoEntity,
+    isImage: Boolean,
     isWatched: Boolean,
     isSaved: Boolean,
     savingProgress: Float?,
     offlineSaveEnabled: Boolean,
     streamingEnabled: Boolean,
+    thumbnailLoader: MediaThumbnailLoader?,
+    resolveStreamTicket: (suspend (String, Boolean) -> StreamUrlTicket?)?,
     onPlay: () -> Unit,
     onSave: () -> Unit
 ) {
     val playable = video.available && streamingEnabled
-    val orientationTag = if (video.width > video.height) "LAND" else "PORT"
+    val orientationTag = if (isImage) "IMG" else if (video.width > video.height) "LAND" else "PORT"
+
+    var imageUrl by remember(video.id) { mutableStateOf<String?>(null) }
+    var videoThumbBitmap by remember(video.id) { mutableStateOf<Bitmap?>(null) }
+
+    LaunchedEffect(video.id, isImage, playable, thumbnailLoader) {
+        if (!playable || thumbnailLoader == null || resolveStreamTicket == null) return@LaunchedEffect
+        if (isImage) {
+            val ticket = resolveStreamTicket(video.id, false)
+            if (ticket != null && ticket.signedUrl.isNotBlank()) {
+                imageUrl = ticket.signedUrl
+            }
+        } else {
+            val cachedFile = thumbnailLoader.getCachedVideoFrameFile(video.id)
+            if (cachedFile != null) {
+                videoThumbBitmap = thumbnailLoader.decodeLocalThumbBitmap(cachedFile)
+                return@LaunchedEffect
+            }
+            val ticket = resolveStreamTicket(video.id, false) ?: return@LaunchedEffect
+            val extracted = thumbnailLoader.loadOrExtractVideoFrame(video.id, ticket.signedUrl)
+            if (extracted != null) {
+                videoThumbBitmap = thumbnailLoader.decodeLocalThumbBitmap(extracted)
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -501,19 +657,36 @@ private fun VideoPreviewGridCard(
             .clickable(enabled = playable, onClick = onPlay)
             .testTag("video_grid_card_${video.id}")
     ) {
-        // Honest crimson/black video preview placeholder (archive has no thumbnail URLs; never downloads full video)
+        // Real thumbnail preview (Coil for images, cached keyframe JPEG for videos) with clean placeholder fallback
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 10f)
                 .background(PureBlack)
                 .border(1.dp, CrimsonDeep)
-                .padding(8.dp)
         ) {
+            if (isImage && !imageUrl.isNullOrBlank() && thumbnailLoader != null) {
+                SubcomposeAsyncImage(
+                    model = imageUrl,
+                    imageLoader = thumbnailLoader.imageLoader,
+                    contentDescription = stringResource(R.string.cd_image_preview),
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else if (!isImage && videoThumbBitmap != null) {
+                Image(
+                    bitmap = videoThumbBitmap!!.asImageBitmap(),
+                    contentDescription = stringResource(R.string.cd_video_thumbnail),
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
             // Top-left storage bucket index
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
+                    .padding(6.dp)
                     .background(PureBlack)
                     .border(1.dp, CrimsonDeep)
                     .padding(horizontal = 5.dp, vertical = 2.dp)
@@ -527,37 +700,48 @@ private fun VideoPreviewGridCard(
                 )
             }
 
-            // Top-right orientation indicator
-            Text(
-                text = orientationTag,
-                fontFamily = MonoFontFamily,
-                fontSize = 9.sp,
-                color = CrimsonDeep,
-                modifier = Modifier.align(Alignment.TopEnd)
-            )
-
-            // Center play affordance
+            // Top-right media type / orientation badge
             Box(
                 modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(38.dp)
-                    .background(if (playable) CrimsonDeep else PureBlack)
-                    .border(1.dp, CrimsonDeep),
-                contentAlignment = Alignment.Center
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .background(PureBlack)
+                    .border(1.dp, CrimsonDeep)
+                    .padding(horizontal = 5.dp, vertical = 2.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Default.PlayArrow,
-                    contentDescription = stringResource(R.string.action_play),
-                    tint = if (playable) PureBlack else CrimsonDeep,
-                    modifier = Modifier.size(22.dp)
+                Text(
+                    text = orientationTag,
+                    fontFamily = MonoFontFamily,
+                    fontSize = 9.sp,
+                    color = CrimsonDeep
                 )
             }
 
-            // Bottom-right duration badge when available
-            if (video.durationMs > 0L) {
+            // Center play or image icon affordance
+            if (!isImage || imageUrl.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(36.dp)
+                        .background(if (playable) CrimsonDeep else PureBlack)
+                        .border(1.dp, CrimsonDeep),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isImage) Icons.Default.ImageIcon else Icons.Default.PlayArrow,
+                        contentDescription = if (isImage) stringResource(R.string.cd_image_preview) else stringResource(R.string.action_play),
+                        tint = if (playable) PureBlack else CrimsonDeep,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            // Bottom-right duration badge for videos when available
+            if (!isImage && video.durationMs > 0L) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
+                        .padding(6.dp)
                         .background(PureBlack)
                         .border(1.dp, CrimsonDeep)
                         .padding(horizontal = 5.dp, vertical = 2.dp)
@@ -667,6 +851,7 @@ private fun VideoPreviewGridCard(
 @Composable
 private fun VideoCatalogueRow(
     video: CachedVideoEntity,
+    isImage: Boolean = false,
     isWatched: Boolean,
     isSaved: Boolean,
     savingProgress: Float?,
@@ -737,8 +922,8 @@ private fun VideoCatalogueRow(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = stringResource(R.string.action_play),
+                        imageVector = if (isImage) Icons.Default.ImageIcon else Icons.Default.PlayArrow,
+                        contentDescription = if (isImage) stringResource(R.string.cd_image_preview) else stringResource(R.string.action_play),
                         tint = if (video.available && streamingEnabled) PureBlack else CrimsonDeep,
                         modifier = Modifier.size(18.dp)
                     )

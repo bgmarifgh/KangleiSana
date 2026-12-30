@@ -48,6 +48,8 @@ export default defineConfig({
         // Optional configuration (Neon Functions auto-injects branch DATABASE_URL)
         NEON_DATABASE_URL: { value: process.env.NEON_DATABASE_URL, required: false },
         CORS_ALLOWED_ORIGIN: { value: process.env.CORS_ALLOWED_ORIGIN, required: false },
+        OWNER_CONTACT_URL: { value: process.env.OWNER_CONTACT_URL, required: false },
+        UNITY_S2S_SECRET: { value: process.env.UNITY_S2S_SECRET, required: false },
       },
     },
   },
