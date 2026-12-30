@@ -32,7 +32,6 @@ import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -57,13 +56,12 @@ import com.example.R
 import com.kanglei.sana.ads.AdRewardOutcome
 import com.kanglei.sana.ads.UnityAdsManager
 import com.kanglei.sana.core.config.ConfigReadiness
-import com.kanglei.sana.data.remote.IssuedTicketDto
-import com.kanglei.sana.data.remote.TicketBatchDto
+import com.kanglei.sana.core.security.AccessTimerClock
 import com.kanglei.sana.data.remote.TicketSummaryDto
+import com.kanglei.sana.ui.TicketBalanceFormatter
 import com.kanglei.sana.ui.components.CrimsonActionButton
 import com.kanglei.sana.ui.components.FilterTabButton
 import com.kanglei.sana.ui.components.KangleiSanaEmblem
-import com.kanglei.sana.ui.components.StateChip
 import com.kanglei.sana.ui.theme.CrimsonDeep
 import com.kanglei.sana.ui.theme.MonoFontFamily
 import com.kanglei.sana.ui.theme.PureBlack
@@ -85,17 +83,16 @@ fun AuthScreen(
     ownerContactDestination: String?,
     rewardedAdsEnabled: Boolean,
     adsManager: UnityAdsManager,
-    activeBatch: TicketBatchDto?,
-    latestIssuedTicket: IssuedTicketDto?,
     ticketSummary: TicketSummaryDto,
     freeAccessLoading: Boolean,
     freeAccessStatus: String?,
     freeAccessError: String?,
+    freeAccessDiagnostic: String?,
+    tempAccessRemainingMs: Long,
     onLogin: (identifier: String, password: String) -> Unit,
     onSecretCode: (code: String) -> Unit,
-    onStartFreeBatch: (packageId: String) -> Unit,
     onFreeAdOutcome: (AdRewardOutcome) -> Unit,
-    onRedeemTicket: (ticketCode: String) -> Unit,
+    onRedeemAvailable: () -> Unit,
     onRefreshTickets: () -> Unit
 ) {
     val context = LocalContext.current
@@ -105,7 +102,6 @@ fun AuthScreen(
     var identifier by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var secretCode by remember { mutableStateOf("") }
-    var manualTicketCode by remember { mutableStateOf("") }
     var contactLaunchError by remember { mutableStateOf<String?>(null) }
 
     val safeContactDestination = remember(ownerContactDestination) {
@@ -303,137 +299,108 @@ fun AuthScreen(
                 }
 
                 AuthTab.FREE -> {
+                    val availableCount = ticketSummary.available.coerceAtLeast(0)
+                    val availableMins = TicketBalanceFormatter.availableMinutes(ticketSummary)
+                    val redeemLabel = TicketBalanceFormatter.redeemActionLabel(ticketSummary)
+
                     Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.5.dp, CrimsonDeep)
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
-                            text = "Choose a rewarded-ad package to earn a single-use temporary access ticket. Only fully completed ads count.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = CrimsonDeep
+                            text = stringResource(R.string.free_access_title),
+                            style = MaterialTheme.typography.headlineMedium,
+                            fontSize = 18.sp,
+                            letterSpacing = 3.sp,
+                            color = CrimsonDeep,
+                            modifier = Modifier.testTag("free_access_title")
                         )
 
-                        // Package buttons
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, CrimsonDeep)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            PackageCard(
-                                title = "1 AD",
-                                subtitle = "1 MIN",
-                                selected = activeBatch?.packageId == "PACK_1",
-                                onClick = { onStartFreeBatch("PACK_1") },
-                                modifier = Modifier.weight(1f),
-                                testTag = "free_pack_1"
+                            Text(
+                                text = "Saved Tickets: $availableCount",
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = CrimsonDeep,
+                                modifier = Modifier.testTag("free_saved_tickets_count")
                             )
-                            PackageCard(
-                                title = "5 ADS",
-                                subtitle = "5 MIN",
-                                selected = activeBatch?.packageId == "PACK_5",
-                                onClick = { onStartFreeBatch("PACK_5") },
-                                modifier = Modifier.weight(1f),
-                                testTag = "free_pack_5"
-                            )
-                            PackageCard(
-                                title = "30 ADS",
-                                subtitle = "30 MIN",
-                                selected = activeBatch?.packageId == "PACK_30",
-                                onClick = { onStartFreeBatch("PACK_30") },
-                                modifier = Modifier.weight(1f),
-                                testTag = "free_pack_30"
+                            Text(
+                                text = if (availableCount > 0) {
+                                    "Worth $availableMins ${if (availableMins == 1) "minute" else "minutes"} of temporary access. Each completed rewarded ad earns 1 ticket."
+                                } else {
+                                    stringResource(R.string.free_no_tickets_message)
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = CrimsonDeep,
+                                modifier = Modifier.testTag("free_saved_tickets_subtitle")
                             )
                         }
 
-                        if (activeBatch != null) {
-                            Column(
+                        if (tempAccessRemainingMs > 0L) {
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .border(1.dp, CrimsonDeep)
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    .padding(10.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "${activeBatch.packageId} · ${activeBatch.rewardMinutes} MIN",
-                                        fontFamily = MonoFontFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 11.sp,
-                                        color = CrimsonDeep
-                                    )
-                                    StateChip(
-                                        label = "${activeBatch.completedAds}/${activeBatch.requiredAds}",
-                                        filled = false
-                                    )
-                                }
-                                LinearProgressIndicator(
-                                    progress = {
-                                        if (activeBatch.requiredAds > 0) {
-                                            activeBatch.completedAds.toFloat() / activeBatch.requiredAds.toFloat()
-                                        } else 0f
-                                    },
+                                Text(
+                                    text = "Active ticket time: ${AccessTimerClock.formatCountdown(tempAccessRemainingMs)} (re-authentication required)",
+                                    fontFamily = MonoFontFamily,
+                                    fontSize = 10.sp,
                                     color = CrimsonDeep,
-                                    trackColor = PureBlack,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(6.dp)
-                                        .border(1.dp, CrimsonDeep)
-                                )
-                                CrimsonActionButton(
-                                    label = stringResource(R.string.action_watch_reward_ad),
-                                    icon = Icons.Default.PlayCircle,
-                                    filled = true,
-                                    enabled = !freeAccessLoading && activity != null,
-                                    onClick = {
-                                        if (activity != null) {
-                                            adsManager.showRewardedAd(
-                                                activity = activity,
-                                                enabledByBackend = rewardedAdsEnabled,
-                                                onResult = onFreeAdOutcome
-                                            )
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    testTag = "free_watch_ad_button"
+                                    modifier = Modifier.testTag("free_active_timer_note")
                                 )
                             }
                         }
 
-                        if (latestIssuedTicket != null) {
-                            Column(
+                        if (freeAccessLoading) {
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .border(1.5.dp, CrimsonDeep)
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    .height(48.dp)
+                                    .border(1.5.dp, CrimsonDeep),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = "TICKET ISSUED (${latestIssuedTicket.rewardMinutes} MIN)",
-                                    fontFamily = MonoFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 11.sp,
-                                    color = CrimsonDeep
-                                )
-                                Text(
-                                    text = latestIssuedTicket.ticketCode,
-                                    fontFamily = MonoFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 15.sp,
-                                    letterSpacing = 1.5.sp,
-                                    color = CrimsonDeep,
-                                    modifier = Modifier.testTag("free_issued_ticket_code")
-                                )
+                                CircularProgressIndicator(color = CrimsonDeep, strokeWidth = 2.dp)
+                            }
+                        } else {
+                            CrimsonActionButton(
+                                label = stringResource(R.string.action_watch_ads_earn_tickets),
+                                icon = Icons.Default.PlayCircle,
+                                filled = true,
+                                enabled = activity != null,
+                                onClick = {
+                                    if (activity != null) {
+                                        adsManager.showRewardedAd(
+                                            activity = activity,
+                                            enabledByBackend = rewardedAdsEnabled,
+                                            onResult = onFreeAdOutcome
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                testTag = "free_watch_ad_button"
+                            )
+
+                            if (availableCount > 0) {
                                 CrimsonActionButton(
-                                    label = stringResource(R.string.action_redeem_ticket),
+                                    label = redeemLabel,
                                     icon = Icons.Default.ConfirmationNumber,
-                                    filled = true,
-                                    enabled = !freeAccessLoading,
-                                    onClick = { onRedeemTicket(latestIssuedTicket.ticketCode) },
+                                    filled = false,
+                                    enabled = true,
+                                    onClick = onRedeemAvailable,
                                     modifier = Modifier.fillMaxWidth(),
-                                    testTag = "free_redeem_issued_button"
+                                    testTag = "free_redeem_available_button"
                                 )
                             }
                         }
@@ -445,46 +412,40 @@ fun AuthScreen(
                                     .border(1.dp, CrimsonDeep)
                                     .padding(10.dp)
                             ) {
-                                Text(freeAccessStatus, style = MaterialTheme.typography.labelSmall, color = CrimsonDeep)
+                                Text(
+                                    text = freeAccessStatus,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CrimsonDeep,
+                                    modifier = Modifier.testTag("free_access_status")
+                                )
                             }
                         }
 
                         if (!freeAccessError.isNullOrBlank()) {
-                            Box(
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .border(1.5.dp, CrimsonDeep)
-                                    .padding(10.dp)
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Text(freeAccessError, style = MaterialTheme.typography.bodyMedium, color = CrimsonDeep)
+                                Text(
+                                    text = freeAccessError,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = CrimsonDeep,
+                                    modifier = Modifier.testTag("free_access_error")
+                                )
+                                if (!freeAccessDiagnostic.isNullOrBlank()) {
+                                    Text(
+                                        text = freeAccessDiagnostic,
+                                        fontFamily = MonoFontFamily,
+                                        fontSize = 9.sp,
+                                        color = CrimsonDeep,
+                                        modifier = Modifier.testTag("free_access_diagnostic")
+                                    )
+                                }
                             }
                         }
-
-                        Spacer(Modifier.height(4.dp))
-                        OutlinedTextField(
-                            value = manualTicketCode,
-                            onValueChange = { manualTicketCode = it.uppercase() },
-                            label = { Text(stringResource(R.string.auth_ticket_code_label)) },
-                            singleLine = true,
-                            colors = fieldColors,
-                            shape = MaterialTheme.shapes.small,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("free_manual_ticket_input")
-                        )
-                        AuthSubmitOrLoader(
-                            loading = freeAccessLoading,
-                            label = stringResource(R.string.action_redeem_ticket),
-                            icon = Icons.Default.ConfirmationNumber,
-                            onClick = { onRedeemTicket(manualTicketCode) },
-                            testTag = "free_manual_redeem_button"
-                        )
-                        Text(
-                            text = "TICKETS: ${ticketSummary.total} TOTAL · ${ticketSummary.available} AVAIL · ${ticketSummary.redeemed} USED · ${ticketSummary.expired} EXPIRED",
-                            fontFamily = MonoFontFamily,
-                            fontSize = 9.sp,
-                            color = CrimsonDeep
-                        )
                     }
                 }
 
@@ -685,42 +646,6 @@ private fun AuthSubmitOrLoader(
             onClick = onClick,
             modifier = Modifier.fillMaxWidth(),
             testTag = testTag
-        )
-    }
-}
-
-@Composable
-private fun PackageCard(
-    title: String,
-    subtitle: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    testTag: String
-) {
-    Column(
-        modifier = modifier
-            .minimumInteractiveComponentSize()
-            .background(if (selected) CrimsonDeep else PureBlack)
-            .border(1.dp, CrimsonDeep)
-            .clickable(onClick = onClick)
-            .padding(vertical = 10.dp, horizontal = 6.dp)
-            .testTag(testTag),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp)
-    ) {
-        Text(
-            text = title,
-            fontFamily = MonoFontFamily,
-            fontWeight = FontWeight.Bold,
-            fontSize = 11.sp,
-            color = if (selected) PureBlack else CrimsonDeep
-        )
-        Text(
-            text = subtitle,
-            fontFamily = MonoFontFamily,
-            fontSize = 9.sp,
-            color = if (selected) PureBlack else CrimsonDeep
         )
     }
 }

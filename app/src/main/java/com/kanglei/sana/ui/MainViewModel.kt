@@ -124,12 +124,28 @@ data class MainUiState(
     val freeAccessLoading: Boolean = false,
     val freeAccessStatus: String? = null,
     val freeAccessError: String? = null,
+    val freeAccessDiagnostic: String? = null,
     val isTemporarySession: Boolean = false,
     val tempAccessRemainingMs: Long = 0L,
     val canCreateAccount: Boolean = false
 ) {
     val resolvedOwnerContactDestination: String?
         get() = publicConfig?.ownerContactDestination?.takeIf { it.isNotBlank() }
+}
+
+object TicketBalanceFormatter {
+    fun availableMinutes(summary: TicketSummaryDto): Int =
+        if (summary.available > 0 && summary.availableMinutes > 0) summary.availableMinutes
+        else summary.available.coerceAtLeast(0)
+
+    fun redeemActionLabel(summary: TicketSummaryDto): String {
+        val count = summary.available.coerceAtLeast(0)
+        if (count <= 0) return "Redeem Tickets"
+        val minutes = availableMinutes(summary)
+        val ticketWord = if (count == 1) "Ticket" else "Tickets"
+        val minuteWord = if (minutes == 1) "Minute" else "Minutes"
+        return "Redeem $count $ticketWord – $minutes $minuteWord"
+    }
 }
 
 class MainViewModel(
@@ -222,11 +238,27 @@ class MainViewModel(
             val savedLayout = runCatching {
                 homePreferencesStore?.getLayoutMode()
             }.getOrNull() ?: HomeLayoutMode.GRID
+            val persistedDeadline = runCatching { deviceIdStore?.readActiveTicketDeadline() }.getOrNull()
+            val persistedRemainingMs = if (persistedDeadline != null) {
+                val grantedMs = (persistedDeadline.serverExpiresAtEpochMs - persistedDeadline.serverTimeAtSyncEpochMs)
+                    .coerceAtLeast(0L)
+                val effectiveNow = maxOf(persistedDeadline.serverTimeAtSyncEpochMs, System.currentTimeMillis())
+                val remaining = (persistedDeadline.serverExpiresAtEpochMs - effectiveNow).coerceIn(0L, grantedMs)
+                if (remaining <= 0L) {
+                    runCatching { deviceIdStore?.clearActiveTicketDeadline() }
+                }
+                remaining
+            } else {
+                0L
+            }
             _uiState.update {
                 it.copy(
                     session = null,
                     bootChecked = true,
                     homeLayoutMode = savedLayout,
+                    tempAccessRemainingMs = persistedRemainingMs,
+                    isTemporarySession = false,
+                    canCreateAccount = false,
                     configReadiness = BackendConfig.readiness()
                 )
             }
@@ -249,7 +281,7 @@ class MainViewModel(
         }
     }
 
-    fun refreshTickets() {
+    fun refreshTickets(surfaceErrors: Boolean = false) {
         if (!repository.isBackendConfigured) return
         viewModelScope.launch {
             val deviceId = getDeviceId() ?: return@launch
@@ -262,7 +294,16 @@ class MainViewModel(
                         )
                     }
                 }
-                is RepoResult.Failure -> Unit
+                is RepoResult.Failure -> {
+                    if (surfaceErrors) {
+                        _uiState.update {
+                            it.copy(
+                                freeAccessError = res.message,
+                                freeAccessDiagnostic = res.diagnostic?.formatSafe()
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -370,51 +411,153 @@ class MainViewModel(
     }
 
     fun handleFreeAccessAdOutcome(outcome: AdRewardOutcome) {
-        val batch = _uiState.value.activeBatch
         when (outcome) {
             is AdRewardOutcome.SkippedOrFailed -> {
                 _uiState.update {
                     it.copy(
+                        freeAccessLoading = false,
                         freeAccessError = outcome.reason,
-                        freeAccessStatus = "Incomplete or unavailable ads never count toward tickets."
+                        freeAccessDiagnostic = null,
+                        freeAccessStatus = "Incomplete or unavailable ads never earn tickets."
                     )
                 }
             }
             is AdRewardOutcome.VerifiedCompletion -> {
-                if (batch == null) {
-                    _uiState.update { it.copy(freeAccessError = "Select a FREE access package first.") }
+                if (!repository.isBackendConfigured) {
+                    _uiState.update {
+                        it.copy(
+                            freeAccessLoading = false,
+                            freeAccessError = "BGMCloud backend URL is not configured.",
+                            freeAccessDiagnostic = null
+                        )
+                    }
                     return
                 }
                 viewModelScope.launch {
-                    val deviceId = getDeviceId() ?: return@launch
-                    _uiState.update { it.copy(freeAccessLoading = true, freeAccessError = null) }
+                    val deviceId = getDeviceId()
+                    if (deviceId.isNullOrBlank()) {
+                        _uiState.update {
+                            it.copy(
+                                freeAccessLoading = false,
+                                freeAccessError = "Unable to initialize device identifier.",
+                                freeAccessDiagnostic = null
+                            )
+                        }
+                        return@launch
+                    }
+                    _uiState.update {
+                        it.copy(
+                            freeAccessLoading = true,
+                            freeAccessError = null,
+                            freeAccessDiagnostic = null
+                        )
+                    }
                     when (
-                        val res = repository.completeFreeAccessAd(
-                            batchId = batch.batchId,
+                        val res = repository.earnFreeAccessTicket(
                             deviceId = deviceId,
                             adUnitId = outcome.adUnitId,
                             completionToken = outcome.completionToken
                         )
                     ) {
                         is RepoResult.Success -> {
-                            val ticket = res.data.issuedTicket
                             _uiState.update {
                                 it.copy(
                                     freeAccessLoading = false,
-                                    activeBatch = if (ticket != null) null else res.data.batch,
-                                    latestIssuedTicket = ticket,
-                                    freeAccessStatus = if (ticket != null) {
-                                        "Ticket earned (${ticket.rewardMinutes} min). Tap Redeem to enter."
-                                    } else {
-                                        "Progress: ${res.data.batch.completedAds}/${res.data.batch.requiredAds} completed."
-                                    }
+                                    activeBatch = null,
+                                    latestIssuedTicket = res.data.issuedTicket,
+                                    ticketSummary = res.data.summary,
+                                    ticketHistory = res.data.tickets,
+                                    freeAccessError = null,
+                                    freeAccessDiagnostic = null,
+                                    freeAccessStatus = "1 ticket earned (1 minute). Saved Tickets: ${res.data.summary.available}"
                                 )
                             }
-                            refreshTickets()
                         }
                         is RepoResult.Failure -> {
-                            _uiState.update { it.copy(freeAccessLoading = false, freeAccessError = res.message) }
+                            _uiState.update {
+                                it.copy(
+                                    freeAccessLoading = false,
+                                    freeAccessError = res.message,
+                                    freeAccessDiagnostic = res.diagnostic?.formatSafe()
+                                )
+                            }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    fun redeemAvailableTickets() {
+        if (!repository.isBackendConfigured) {
+            _uiState.update {
+                it.copy(
+                    freeAccessError = "BGMCloud backend URL is not configured.",
+                    freeAccessDiagnostic = null
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            val deviceId = getDeviceId()
+            if (deviceId.isNullOrBlank()) {
+                _uiState.update {
+                    it.copy(
+                        freeAccessError = "Unable to initialize device identifier.",
+                        freeAccessDiagnostic = null
+                    )
+                }
+                return@launch
+            }
+            _uiState.update {
+                it.copy(
+                    freeAccessLoading = true,
+                    freeAccessError = null,
+                    freeAccessDiagnostic = null
+                )
+            }
+            when (val res = repository.redeemAvailableTickets(deviceId = deviceId)) {
+                is RepoResult.Success -> {
+                    val redeemed = res.data
+                    val deadline = AccessTimerClock.createDeadline(
+                        expiresAtEpochMs = redeemed.session.expiresAtEpochMs,
+                        serverTimeEpochMs = redeemed.serverTimeEpochMs,
+                        rewardMinutes = redeemed.rewardMinutes,
+                        nowElapsedRealtimeMs = SystemClock.elapsedRealtime()
+                    )
+                    runCatching {
+                        deviceIdStore?.saveActiveTicketDeadline(
+                            serverExpiresAtEpochMs = redeemed.session.expiresAtEpochMs,
+                            serverTimeAtSyncEpochMs = redeemed.serverTimeEpochMs,
+                            rewardMinutes = redeemed.rewardMinutes
+                        )
+                    }
+                    startTempAccessCountdown(deadline)
+                    _uiState.update { state ->
+                        state.copy(
+                            freeAccessLoading = false,
+                            freeAccessStatus = null,
+                            freeAccessError = null,
+                            freeAccessDiagnostic = null,
+                            latestIssuedTicket = null,
+                            ticketSummary = redeemed.summary ?: state.ticketSummary,
+                            isTemporarySession = true,
+                            tempAccessRemainingMs = deadline.remainingMs(),
+                            canCreateAccount = true,
+                            registerError = null,
+                            registerStatus = null
+                        )
+                    }
+                    onAuthenticated(redeemed.session)
+                    refreshTickets()
+                }
+                is RepoResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            freeAccessLoading = false,
+                            freeAccessError = res.message,
+                            freeAccessDiagnostic = res.diagnostic?.formatSafe()
+                        )
                     }
                 }
             }
@@ -424,12 +567,12 @@ class MainViewModel(
     fun redeemTicketCode(ticketCode: String) {
         val clean = ticketCode.trim().uppercase()
         if (clean.isBlank()) {
-            _uiState.update { it.copy(freeAccessError = "Enter a valid ticket code.") }
+            _uiState.update { it.copy(freeAccessError = "Enter a valid ticket code.", freeAccessDiagnostic = null) }
             return
         }
         viewModelScope.launch {
             val deviceId = getDeviceId() ?: return@launch
-            _uiState.update { it.copy(freeAccessLoading = true, freeAccessError = null) }
+            _uiState.update { it.copy(freeAccessLoading = true, freeAccessError = null, freeAccessDiagnostic = null) }
             when (val res = repository.redeemAccessTicket(clean, deviceId)) {
                 is RepoResult.Success -> {
                     val redeemed = res.data
@@ -439,12 +582,20 @@ class MainViewModel(
                         rewardMinutes = redeemed.rewardMinutes,
                         nowElapsedRealtimeMs = SystemClock.elapsedRealtime()
                     )
+                    runCatching {
+                        deviceIdStore?.saveActiveTicketDeadline(
+                            serverExpiresAtEpochMs = redeemed.session.expiresAtEpochMs,
+                            serverTimeAtSyncEpochMs = redeemed.serverTimeEpochMs,
+                            rewardMinutes = redeemed.rewardMinutes
+                        )
+                    }
                     startTempAccessCountdown(deadline)
                     _uiState.update {
                         it.copy(
                             freeAccessLoading = false,
                             freeAccessStatus = null,
                             freeAccessError = null,
+                            freeAccessDiagnostic = null,
                             latestIssuedTicket = null,
                             isTemporarySession = true,
                             tempAccessRemainingMs = deadline.remainingMs(),
@@ -457,7 +608,13 @@ class MainViewModel(
                     refreshTickets()
                 }
                 is RepoResult.Failure -> {
-                    _uiState.update { it.copy(freeAccessLoading = false, freeAccessError = res.message) }
+                    _uiState.update {
+                        it.copy(
+                            freeAccessLoading = false,
+                            freeAccessError = res.message,
+                            freeAccessDiagnostic = res.diagnostic?.formatSafe()
+                        )
+                    }
                 }
             }
         }
@@ -472,6 +629,7 @@ class MainViewModel(
                 _uiState.update { it.copy(tempAccessRemainingMs = rem, isTemporarySession = true) }
                 if (rem <= 0L) {
                     activeTempDeadline = null
+                    runCatching { deviceIdStore?.clearActiveTicketDeadline() }
                     lockForReauthentication(reason = "Temporary FREE access ticket expired. Redeem another ticket or sign in.")
                     break
                 }
@@ -830,9 +988,11 @@ class MainViewModel(
 
     fun signOut() {
         viewModelScope.launch {
+            stopTempAccessCountdown()
             clearLivePlaybackVideo()
             cachedRestoreState = null
             playbackStateStore?.clear()
+            runCatching { deviceIdStore?.clearActiveTicketDeadline() }
             repository.logout()
             _uiState.update {
                 MainUiState(
@@ -840,6 +1000,8 @@ class MainViewModel(
                     configReadiness = BackendConfig.readiness()
                 )
             }
+            refreshPublicConfig()
+            refreshTickets()
         }
     }
 

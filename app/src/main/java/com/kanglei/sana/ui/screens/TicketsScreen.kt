@@ -159,7 +159,7 @@ fun TicketsScreen(
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = "Complete a rewarded-ad package from the Access screen (FREE tab) to earn a single-use ticket.",
+                        text = "Use Watch Ads to Earn Tickets on the Access screen (FREE tab). Each completed rewarded ad earns 1 ticket worth 1 minute.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = CrimsonDeep
                     )
@@ -237,7 +237,7 @@ private fun TicketHistoryRow(ticket: TicketRecordDto) {
         }
         Spacer(Modifier.height(2.dp))
         Text(
-            text = "PACKAGE: ${ticket.packageId} · ISSUED: $createdStr",
+            text = "1 AD = 1 MIN · ISSUED: $createdStr",
             fontFamily = MonoFontFamily,
             fontSize = 10.sp,
             color = CrimsonDeep

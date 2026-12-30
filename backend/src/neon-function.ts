@@ -11,6 +11,7 @@ const app = createApp();
  */
 export async function handleFetch(request: Request): Promise<Response> {
   const url = new URL(request.url);
+  const normalizedPath = url.pathname.replace(/^\/bgmcloudapi(?=\/(?:v1\/|health(?:$|\/)))/i, "") || "/";
   const bodyBuffer =
     request.method === "GET" || request.method === "HEAD"
       ? undefined
@@ -20,7 +21,7 @@ export async function handleFetch(request: Request): Promise<Response> {
     const socket = new Socket();
     const req = new http.IncomingMessage(socket);
     req.method = request.method;
-    req.url = `${url.pathname}${url.search}`;
+    req.url = `${normalizedPath}${url.search}`;
     req.headers = {};
     request.headers.forEach((value, key) => {
       req.headers[key.toLowerCase()] = value;

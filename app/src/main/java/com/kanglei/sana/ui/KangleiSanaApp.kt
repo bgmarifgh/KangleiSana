@@ -100,17 +100,16 @@ fun KangleiSanaApp(
                 ownerContactDestination = state.resolvedOwnerContactDestination,
                 rewardedAdsEnabled = controls.rewardedAdsEnabled,
                 adsManager = container.unityAdsManager,
-                activeBatch = state.activeBatch,
-                latestIssuedTicket = state.latestIssuedTicket,
                 ticketSummary = state.ticketSummary,
                 freeAccessLoading = state.freeAccessLoading,
                 freeAccessStatus = state.freeAccessStatus,
                 freeAccessError = state.freeAccessError,
+                freeAccessDiagnostic = state.freeAccessDiagnostic,
+                tempAccessRemainingMs = state.tempAccessRemainingMs,
                 onLogin = viewModel::loginWithCredentials,
                 onSecretCode = viewModel::loginWithSecretCode,
-                onStartFreeBatch = viewModel::startFreeAccessBatch,
                 onFreeAdOutcome = viewModel::handleFreeAccessAdOutcome,
-                onRedeemTicket = viewModel::redeemTicketCode,
+                onRedeemAvailable = viewModel::redeemAvailableTickets,
                 onRefreshTickets = viewModel::refreshTickets
             )
             return@KangleiSanaTheme

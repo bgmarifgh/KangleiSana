@@ -97,6 +97,12 @@ interface BgmCloudApiService {
         @Body request: CompleteAdRequest
     ): CompleteAdResponse
 
+    @POST("v1/free-access/tickets/earn")
+    suspend fun earnFreeAccessTicket(@Body request: EarnTicketRequest): EarnTicketResponse
+
+    @POST("v1/free-access/tickets/redeem-available")
+    suspend fun redeemAvailableTickets(@Body request: RedeemAvailableTicketsRequest): RedeemAvailableTicketsResponse
+
     @POST("v1/free-access/tickets/redeem")
     suspend fun redeemFreeAccessTicket(@Body request: RedeemTicketRequest): RedeemTicketResponse
 

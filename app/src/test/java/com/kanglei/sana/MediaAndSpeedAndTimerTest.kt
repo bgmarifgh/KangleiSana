@@ -125,4 +125,42 @@ class MediaAndSpeedAndTimerTest {
         assertTrue(regResp.isTemporaryTicketSession)
         assertEquals(42_000L, regResp.remainingAccessMs)
     }
+
+    @Test
+    fun apiDiagnostic_formatsSafelyWithoutSecrets() {
+        val diag = com.kanglei.sana.data.repository.ApiDiagnostic(
+            method = "POST",
+            endpointPath = "/v1/free-access/tickets/earn",
+            httpStatus = 404,
+            errorCode = "ENDPOINT_NOT_FOUND"
+        )
+        assertEquals("POST /v1/free-access/tickets/earn · HTTP 404 · ENDPOINT_NOT_FOUND", diag.formatSafe())
+
+        val networkDiag = com.kanglei.sana.data.repository.ApiDiagnostic(
+            method = "GET",
+            endpointPath = "/v1/tickets/me",
+            httpStatus = null,
+            errorCode = "NETWORK_ERROR"
+        )
+        assertEquals("GET /v1/tickets/me · NETWORK_ERROR", networkDiag.formatSafe())
+    }
+
+    @Test
+    fun ticketBalanceFormatter_computesDynamicMinutesAndLabels() {
+        val zero = com.kanglei.sana.data.remote.TicketSummaryDto(available = 0, availableMinutes = 0)
+        assertEquals(0, com.kanglei.sana.ui.TicketBalanceFormatter.availableMinutes(zero))
+        assertEquals("Redeem Tickets", com.kanglei.sana.ui.TicketBalanceFormatter.redeemActionLabel(zero))
+
+        val one = com.kanglei.sana.data.remote.TicketSummaryDto(available = 1, availableMinutes = 1)
+        assertEquals(1, com.kanglei.sana.ui.TicketBalanceFormatter.availableMinutes(one))
+        assertEquals("Redeem 1 Ticket – 1 Minute", com.kanglei.sana.ui.TicketBalanceFormatter.redeemActionLabel(one))
+
+        val threeFallback = com.kanglei.sana.data.remote.TicketSummaryDto(available = 3, availableMinutes = 0)
+        assertEquals(3, com.kanglei.sana.ui.TicketBalanceFormatter.availableMinutes(threeFallback))
+        assertEquals("Redeem 3 Tickets – 3 Minutes", com.kanglei.sana.ui.TicketBalanceFormatter.redeemActionLabel(threeFallback))
+
+        val twelve = com.kanglei.sana.data.remote.TicketSummaryDto(available = 12, availableMinutes = 12)
+        assertEquals(12, com.kanglei.sana.ui.TicketBalanceFormatter.availableMinutes(twelve))
+        assertEquals("Redeem 12 Tickets – 12 Minutes", com.kanglei.sana.ui.TicketBalanceFormatter.redeemActionLabel(twelve))
+    }
 }

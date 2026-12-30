@@ -226,6 +226,14 @@ class MandatoryReauthAndRestoreTest {
         override suspend fun getMyTickets(deviceId: String): com.kanglei.sana.data.remote.TicketsMeResponse =
             com.kanglei.sana.data.remote.TicketsMeResponse()
 
+        override suspend fun earnFreeAccessTicket(
+            request: com.kanglei.sana.data.remote.EarnTicketRequest
+        ): com.kanglei.sana.data.remote.EarnTicketResponse = throw UnsupportedOperationException()
+
+        override suspend fun redeemAvailableTickets(
+            request: com.kanglei.sana.data.remote.RedeemAvailableTicketsRequest
+        ): com.kanglei.sana.data.remote.RedeemAvailableTicketsResponse = throw UnsupportedOperationException()
+
         private fun defaultControls() = BackendControlsDto(
             appAccessEnabled = true,
             streamingEnabled = true,

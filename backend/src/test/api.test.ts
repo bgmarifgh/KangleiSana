@@ -443,6 +443,20 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       return { rows: sessions.filter((s) => s.user_id === params[0]) as never[] };
     }
     if (q.startsWith("INSERT INTO ks_ticket_batches")) {
+      if (q.includes("'PACK_1', 1, 1, 1, 'COMPLETED'")) {
+        const [id, user_id, device_id_hash] = params as [string, string | null, string];
+        ticketBatches.push({
+          id,
+          user_id,
+          device_id_hash,
+          package_id: "PACK_1",
+          required_ads: 1,
+          completed_ads: 1,
+          reward_minutes: 1,
+          status: "COMPLETED",
+        });
+        return { rows: [] };
+      }
       const [id, user_id, device_id_hash, package_id, required_ads, reward_minutes] = params as [
         string,
         string | null,
@@ -485,6 +499,25 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       return { rows: [] };
     }
     if (q.startsWith("INSERT INTO ks_access_tickets")) {
+      if (q.includes("'PACK_1', 1, 'AVAILABLE'")) {
+        const [id, ticket_code_hash, ticket_code_masked, user_id, device_id_hash, expires_at] =
+          params as [string, string, string, string | null, string, Date];
+        accessTickets.push({
+          id,
+          ticket_code_hash,
+          ticket_code_masked,
+          user_id,
+          device_id_hash,
+          package_id: "PACK_1",
+          reward_minutes: 1,
+          status: "AVAILABLE",
+          issued_at: new Date(),
+          redeemed_at: null,
+          expires_at,
+          redeemed_session_id: null,
+        });
+        return { rows: [] };
+      }
       const [id, ticket_code_hash, ticket_code_masked, user_id, device_id_hash, package_id, reward_minutes, expires_at] =
         params as [string, string, string, string | null, string, string, number, Date];
       accessTickets.push({
@@ -507,6 +540,28 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       const t = accessTickets.find((x) => x.ticket_code_hash === params[0]);
       return { rows: (t ? [t] : []) as never[] };
     }
+    if (q.startsWith("WITH picked AS")) {
+      const [uid, deviceHash, limit] = params as [string, string, number];
+      const includeUser = q.includes("user_id = $1 OR device_id_hash = $2");
+      const now = Date.now();
+      const eligible = accessTickets
+        .filter(
+          (t) =>
+            (includeUser ? t.user_id === uid || t.device_id_hash === deviceHash : t.device_id_hash === deviceHash) &&
+            t.status === "AVAILABLE" &&
+            t.expires_at.getTime() > now
+        )
+        .sort((a, b) => a.expires_at.getTime() - b.expires_at.getTime() || a.issued_at.getTime() - b.issued_at.getTime())
+        .slice(0, limit);
+      const claimed: Array<{ id: string; reward_minutes: number }> = [];
+      for (const t of eligible) {
+        t.status = "REDEEMED";
+        t.redeemed_at = new Date();
+        t.user_id = uid;
+        claimed.push({ id: t.id, reward_minutes: t.reward_minutes });
+      }
+      return { rows: claimed as never[] };
+    }
     if (q.startsWith("UPDATE ks_access_tickets SET status = 'EXPIRED'")) {
       const t = accessTickets.find((x) => x.id === params[0]);
       if (t) t.status = "EXPIRED";
@@ -521,6 +576,11 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       t.user_id = uid;
       return { rows: [{ id: t.id, reward_minutes: t.reward_minutes }] as never[] };
     }
+    if (q.startsWith("UPDATE ks_access_tickets SET redeemed_session_id = $1 WHERE id = ANY")) {
+      const [sid, ids] = params as [string, string[]];
+      accessTickets.filter((x) => ids.includes(x.id)).forEach((x) => (x.redeemed_session_id = sid));
+      return { rows: [] };
+    }
     if (q.startsWith("UPDATE ks_access_tickets SET redeemed_session_id = $1")) {
       const [sid, id] = params as [string, string];
       const t = accessTickets.find((x) => x.id === id);
@@ -528,12 +588,24 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       return { rows: [] };
     }
     if (q.startsWith("SELECT id, user_id, reward_minutes, status, package_id FROM ks_access_tickets WHERE redeemed_session_id = $1")) {
-      const t = accessTickets.find((x) => x.redeemed_session_id === params[0] && x.status === "REDEEMED");
-      return { rows: (t ? [{ id: t.id, user_id: t.user_id, reward_minutes: t.reward_minutes, status: t.status, package_id: t.package_id }] : []) as never[] };
+      const rows = accessTickets
+        .filter((x) => x.redeemed_session_id === params[0] && x.status === "REDEEMED")
+        .map((t) => ({ id: t.id, user_id: t.user_id, reward_minutes: t.reward_minutes, status: t.status, package_id: t.package_id }));
+      return { rows: rows as never[] };
     }
     if (q.startsWith("SELECT id, user_id FROM ks_access_tickets WHERE redeemed_session_id = $1")) {
-      const t = accessTickets.find((x) => x.redeemed_session_id === params[0] && x.status === "REDEEMED");
-      return { rows: (t ? [{ id: t.id, user_id: t.user_id }] : []) as never[] };
+      const rows = accessTickets
+        .filter((x) => x.redeemed_session_id === params[0] && x.status === "REDEEMED")
+        .map((t) => ({ id: t.id, user_id: t.user_id }));
+      return { rows: rows as never[] };
+    }
+    if (q.startsWith("UPDATE ks_access_tickets SET user_id = $1 WHERE redeemed_session_id = $2 AND user_id = $3 AND status = 'REDEEMED'")) {
+      const [newUid, sid, oldUid] = params as [string, string, string];
+      const matched = accessTickets.filter(
+        (x) => x.redeemed_session_id === sid && x.user_id === oldUid && x.status === "REDEEMED"
+      );
+      matched.forEach((t) => (t.user_id = newUid));
+      return { rows: matched.map((t) => ({ id: t.id })) as never[] };
     }
     if (q.startsWith("UPDATE ks_access_tickets SET user_id = $1 WHERE id = $2 AND user_id = $3 AND status = 'REDEEMED'")) {
       const [newUid, id, oldUid] = params as [string, string, string];
@@ -1334,9 +1406,9 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     const beforeTickets = await api("/v1/tickets/me", { headers: { "X-Device-Id": deviceId } });
     assert.equal(beforeTickets.status, 200);
     const beforeJson = (await beforeTickets.json()) as {
-      summary: { total: number; available: number; redeemed: number; expired: number };
+      summary: { total: number; available: number; availableMinutes: number; redeemed: number; expired: number };
     };
-    assert.deepEqual(beforeJson.summary, { total: 1, available: 1, redeemed: 0, expired: 0 });
+    assert.deepEqual(beforeJson.summary, { total: 1, available: 1, availableMinutes: 5, redeemed: 0, expired: 0 });
 
     // Redeem once -> succeeds and issues ~5 minute session
     const redeem1 = await api("/v1/free-access/tickets/redeem", {
@@ -1369,8 +1441,143 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     });
     assert.equal(afterTickets.status, 200);
     const afterJson = (await afterTickets.json()) as {
-      summary: { total: number; available: number; redeemed: number; expired: number };
+      summary: { total: number; available: number; availableMinutes: number; redeemed: number; expired: number };
     };
-    assert.deepEqual(afterJson.summary, { total: 1, available: 0, redeemed: 1, expired: 0 });
+    assert.deepEqual(afterJson.summary, { total: 1, available: 0, availableMinutes: 0, redeemed: 1, expired: 0 });
+  });
+
+  it("earns 1 ticket per completed ad, prevents duplicates, atomically redeems dynamic ticket balance, locks multi-ticket registration reuse, and returns safe 404 diagnostics", async () => {
+    resetState(true);
+    const deviceId = "device-dynamic-tickets-777";
+
+    // Earn 3 tickets (1 completed ad = 1 ticket = 1 minute)
+    for (let i = 1; i <= 3; i++) {
+      const earnRes = await api("/v1/free-access/tickets/earn", {
+        method: "POST",
+        body: JSON.stringify({
+          deviceId,
+          adUnitId: "Rewarded_Android",
+          completionToken: `dyn-tok-${i}`,
+        }),
+      });
+      assert.equal(earnRes.status, 201);
+      const earned = (await earnRes.json()) as {
+        issuedTicket: { rewardMinutes: number };
+        summary: { available: number; availableMinutes: number };
+      };
+      assert.equal(earned.issuedTicket.rewardMinutes, 1);
+      assert.equal(earned.summary.available, i);
+      assert.equal(earned.summary.availableMinutes, i);
+    }
+
+    // Duplicate callback rejected with 409 DUPLICATE_REWARD_CALLBACK
+    const dupEarn = await api("/v1/free-access/tickets/earn", {
+      method: "POST",
+      body: JSON.stringify({
+        deviceId,
+        adUnitId: "Rewarded_Android",
+        completionToken: "dyn-tok-2",
+      }),
+    });
+    assert.equal(dupEarn.status, 409);
+    const dupJson = (await dupEarn.json()) as { code: string };
+    assert.equal(dupJson.code, "DUPLICATE_REWARD_CALLBACK");
+
+    // Add 1 expired ticket to confirm it is excluded from available balance & redemption
+    accessTickets.push({
+      id: "exp-ticket-1",
+      ticket_code_hash: sha256Hex("KS-EXPD-0000-0001"),
+      ticket_code_masked: "KS-****-****-0001",
+      user_id: null,
+      device_id_hash: sha256Hex(deviceId),
+      package_id: "PACK_1",
+      reward_minutes: 1,
+      status: "AVAILABLE",
+      issued_at: new Date(Date.now() - 86_400_000 * 10),
+      redeemed_at: null,
+      expires_at: new Date(Date.now() - 10_000),
+      redeemed_session_id: null,
+    });
+
+    const balanceRes = await api("/v1/tickets/me", { headers: { "X-Device-Id": deviceId } });
+    assert.equal(balanceRes.status, 200);
+    const balanceJson = (await balanceRes.json()) as {
+      summary: { total: number; available: number; availableMinutes: number; redeemed: number; expired: number };
+    };
+    assert.deepEqual(balanceJson.summary, { total: 4, available: 3, availableMinutes: 3, redeemed: 0, expired: 1 });
+
+    // Redeem all available tickets atomically -> 3 tickets = 3 minutes
+    const redeemRes = await api("/v1/free-access/tickets/redeem-available", {
+      method: "POST",
+      body: JSON.stringify({ deviceId }),
+    });
+    assert.equal(redeemRes.status, 200);
+    const redeemed = (await redeemRes.json()) as {
+      accessToken: string;
+      redeemedCount: number;
+      rewardMinutes: number;
+      expiresAtEpochMs: number;
+      serverTimeEpochMs: number;
+      summary: { available: number; availableMinutes: number; redeemed: number; expired: number };
+    };
+    assert.equal(redeemed.redeemedCount, 3);
+    assert.equal(redeemed.rewardMinutes, 3);
+    assert.equal(redeemed.summary.available, 0);
+    assert.equal(redeemed.summary.availableMinutes, 0);
+    assert.equal(redeemed.summary.redeemed, 3);
+    const ttlMs = redeemed.expiresAtEpochMs - redeemed.serverTimeEpochMs;
+    assert.ok(ttlMs >= 2 * 60_000 && ttlMs <= 4 * 60_000);
+
+    // Second redeem fails cleanly (never negative!)
+    const redeemAgain = await api("/v1/free-access/tickets/redeem-available", {
+      method: "POST",
+      body: JSON.stringify({ deviceId }),
+    });
+    assert.equal(redeemAgain.status, 409);
+    const againJson = (await redeemAgain.json()) as { code: string };
+    assert.equal(againJson.code, "NO_AVAILABLE_TICKETS");
+
+    // Register 1st account using the 3-ticket redeemed session -> succeeds & activates immediately
+    const reg1 = await api("/v1/auth/register", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${redeemed.accessToken}` },
+      body: JSON.stringify({
+        username: "dynuser1",
+        email: "dynuser1@example.org",
+        password: "StrongPassword#2026",
+      }),
+    });
+    assert.equal(reg1.status, 201);
+    const reg1Json = (await reg1.json()) as {
+      pendingApproval: boolean;
+      isActive: boolean;
+      sessionExpiresAtEpochMs: number;
+    };
+    assert.equal(reg1Json.pendingApproval, false);
+    assert.equal(reg1Json.isActive, true);
+    assert.equal(reg1Json.sessionExpiresAtEpochMs, redeemed.expiresAtEpochMs);
+
+    // Register 2nd account using the SAME 3-ticket session -> MUST fail with 409 (all 3 tickets claimed!)
+    const reg2 = await api("/v1/auth/register", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${redeemed.accessToken}` },
+      body: JSON.stringify({
+        username: "dynuser2",
+        email: "dynuser2@example.org",
+        password: "StrongPassword#2026",
+      }),
+    });
+    assert.equal(reg2.status, 409);
+    const reg2Json = (await reg2.json()) as { code: string };
+    assert.equal(reg2Json.code, "TICKET_ALREADY_USED");
+
+    // Catch-all 404 returns safe diagnostics without secrets
+    const missing = await api("/v1/does-not-exist", { method: "POST" });
+    assert.equal(missing.status, 404);
+    const missingJson = (await missing.json()) as { error: string; code: string; path: string; method: string };
+    assert.equal(missingJson.error, "Endpoint not found");
+    assert.equal(missingJson.code, "ENDPOINT_NOT_FOUND");
+    assert.equal(missingJson.path, "/v1/does-not-exist");
+    assert.equal(missingJson.method, "POST");
   });
 });

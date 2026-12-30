@@ -135,13 +135,15 @@ jobs:
           BGMCLOUD_05_SECRET_ACCESS_KEY: ${{ secrets.BGMCLOUD_05_SECRET_ACCESS_KEY }}
           BGMCLOUD_05_BUCKET: ${{ secrets.BGMCLOUD_05_BUCKET || 'telegram-archive' }}
           CORS_ALLOWED_ORIGIN: ${{ secrets.CORS_ALLOWED_ORIGIN }}
+          OWNER_CONTACT_URL: ${{ secrets.OWNER_CONTACT_URL }}
+          UNITY_S2S_SECRET: ${{ secrets.UNITY_S2S_SECRET }}
         run: |
           umask 077
           python3 -c '
           import os
           keys = [
             "NEON_DATABASE_URL", "BGMCLOUD_API_SECRET", "AUTH_SESSION_SECRET", "ADMIN_BOOTSTRAP_CODE",
-            "CORS_ALLOWED_ORIGIN",
+            "CORS_ALLOWED_ORIGIN", "OWNER_CONTACT_URL", "UNITY_S2S_SECRET",
             "BGMCLOUD_01_ENDPOINT", "BGMCLOUD_01_ACCESS_KEY_ID", "BGMCLOUD_01_SECRET_ACCESS_KEY", "BGMCLOUD_01_BUCKET",
             "BGMCLOUD_02_ENDPOINT", "BGMCLOUD_02_ACCESS_KEY_ID", "BGMCLOUD_02_SECRET_ACCESS_KEY", "BGMCLOUD_02_BUCKET",
             "BGMCLOUD_03_ENDPOINT", "BGMCLOUD_03_ACCESS_KEY_ID", "BGMCLOUD_03_SECRET_ACCESS_KEY", "BGMCLOUD_03_BUCKET",
@@ -184,6 +186,8 @@ jobs:
           BGMCLOUD_05_SECRET_ACCESS_KEY: ${{ secrets.BGMCLOUD_05_SECRET_ACCESS_KEY }}
           BGMCLOUD_05_BUCKET: ${{ secrets.BGMCLOUD_05_BUCKET || 'telegram-archive' }}
           CORS_ALLOWED_ORIGIN: ${{ secrets.CORS_ALLOWED_ORIGIN }}
+          OWNER_CONTACT_URL: ${{ secrets.OWNER_CONTACT_URL }}
+          UNITY_S2S_SECRET: ${{ secrets.UNITY_S2S_SECRET }}
         run: neon deploy --project-id "$NEON_PROJECT_ID" --env .env.deploy
 
       - name: Cleanup ephemeral env file

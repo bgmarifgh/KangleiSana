@@ -283,6 +283,7 @@ data class RedeemTicketResponse(
 data class TicketSummaryDto(
     val total: Int = 0,
     val available: Int = 0,
+    val availableMinutes: Int = 0,
     val redeemed: Int = 0,
     val expired: Int = 0
 )
@@ -304,5 +305,47 @@ data class TicketsMeResponse(
     val summary: TicketSummaryDto = TicketSummaryDto(),
     val tickets: List<TicketRecordDto> = emptyList(),
     val serverTimeEpochMs: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class EarnTicketRequest(
+    val deviceId: String,
+    val adUnitId: String,
+    val completionToken: String,
+    val hmacSignature: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class EarnTicketResponse(
+    val issuedTicket: IssuedTicketDto,
+    val summary: TicketSummaryDto = TicketSummaryDto(),
+    val tickets: List<TicketRecordDto> = emptyList(),
+    val verifiedVia: String = "CALLBACK_PROOF",
+    val serverTimeEpochMs: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class RedeemAvailableTicketsRequest(
+    val deviceId: String,
+    val count: Int? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class RedeemAvailableTicketsResponse(
+    val sessionId: String,
+    val accessToken: String,
+    val refreshToken: String,
+    val userId: String,
+    val username: String,
+    val role: String,
+    val isActive: Boolean,
+    val expiresAtEpochMs: Long,
+    val serverTimeEpochMs: Long = 0L,
+    val isTemporaryTicketSession: Boolean = true,
+    val redeemedTicketId: String,
+    val redeemedTicketIds: List<String> = emptyList(),
+    val redeemedCount: Int = 1,
+    val rewardMinutes: Int,
+    val summary: TicketSummaryDto = TicketSummaryDto()
 )
 

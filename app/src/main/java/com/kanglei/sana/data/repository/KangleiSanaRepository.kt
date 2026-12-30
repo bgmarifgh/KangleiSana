@@ -18,9 +18,12 @@ import com.kanglei.sana.data.remote.BgmCloudApiService
 import com.kanglei.sana.data.remote.CompleteAdRequest
 import com.kanglei.sana.data.remote.CompleteAdResponse
 import com.kanglei.sana.data.remote.CreateBatchRequest
+import com.kanglei.sana.data.remote.EarnTicketRequest
+import com.kanglei.sana.data.remote.EarnTicketResponse
 import com.kanglei.sana.data.remote.LoginRequest
 import com.kanglei.sana.data.remote.OfflineAuthorizeRequest
 import com.kanglei.sana.data.remote.PublicConfigResponse
+import com.kanglei.sana.data.remote.RedeemAvailableTicketsRequest
 import com.kanglei.sana.data.remote.RedeemTicketRequest
 import com.kanglei.sana.data.remote.RefreshRequest
 import com.kanglei.sana.data.remote.RegisterRequest
@@ -28,6 +31,7 @@ import com.kanglei.sana.data.remote.RegisterResponse
 import com.kanglei.sana.data.remote.RewardVerifyRequest
 import com.kanglei.sana.data.remote.SecretCodeRequest
 import com.kanglei.sana.data.remote.TicketBatchDto
+import com.kanglei.sana.data.remote.TicketSummaryDto
 import com.kanglei.sana.data.remote.TicketsMeResponse
 import com.kanglei.sana.data.remote.UserStatusUpdateRequest
 import com.kanglei.sana.data.remote.VisibilityUpdateRequest
@@ -91,15 +95,39 @@ data class RedeemedTicketSession(
     val session: StoredSession,
     val serverTimeEpochMs: Long,
     val rewardMinutes: Int,
-    val redeemedTicketId: String
+    val redeemedTicketId: String,
+    val redeemedCount: Int = 1,
+    val summary: TicketSummaryDto? = null
 )
+
+data class ApiDiagnostic(
+    val method: String,
+    val endpointPath: String,
+    val httpStatus: Int? = null,
+    val errorCode: String? = null
+) {
+    fun formatSafe(): String = buildString {
+        append(method)
+        append(' ')
+        append(endpointPath)
+        if (httpStatus != null) {
+            append(" · HTTP ")
+            append(httpStatus)
+        }
+        if (!errorCode.isNullOrBlank()) {
+            append(" · ")
+            append(errorCode)
+        }
+    }
+}
 
 sealed interface RepoResult<out T> {
     data class Success<T>(val data: T) : RepoResult<T>
     data class Failure(
         val message: String,
         val requiresReauth: Boolean = false,
-        val unconfigured: Boolean = false
+        val unconfigured: Boolean = false,
+        val diagnostic: ApiDiagnostic? = null
     ) : RepoResult<Nothing>
 }
 
@@ -491,9 +519,57 @@ class KangleiSanaRepository(
         }
     }
 
+    suspend fun earnFreeAccessTicket(
+        deviceId: String,
+        adUnitId: String,
+        completionToken: String
+    ): RepoResult<EarnTicketResponse> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall(defaultMethod = "POST", defaultPath = "/v1/free-access/tickets/earn") {
+            api.earnFreeAccessTicket(
+                EarnTicketRequest(
+                    deviceId = deviceId,
+                    adUnitId = adUnitId,
+                    completionToken = completionToken
+                )
+            )
+        }
+    }
+
+    suspend fun redeemAvailableTickets(
+        deviceId: String,
+        count: Int? = null
+    ): RepoResult<RedeemedTicketSession> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall(defaultMethod = "POST", defaultPath = "/v1/free-access/tickets/redeem-available") {
+            val res = api.redeemAvailableTickets(
+                RedeemAvailableTicketsRequest(deviceId = deviceId, count = count)
+            )
+            val session = StoredSession(
+                sessionId = res.sessionId,
+                accessToken = res.accessToken,
+                refreshToken = res.refreshToken,
+                userId = res.userId,
+                username = res.username,
+                role = res.role,
+                isActive = res.isActive,
+                expiresAtEpochMs = res.expiresAtEpochMs
+            )
+            sessionStore.save(session)
+            RedeemedTicketSession(
+                session = session,
+                serverTimeEpochMs = if (res.serverTimeEpochMs > 0L) res.serverTimeEpochMs else System.currentTimeMillis(),
+                rewardMinutes = res.rewardMinutes,
+                redeemedTicketId = res.redeemedTicketId,
+                redeemedCount = res.redeemedCount,
+                summary = res.summary
+            )
+        }
+    }
+
     suspend fun redeemAccessTicket(ticketCode: String, deviceId: String): RepoResult<RedeemedTicketSession> {
         val api = apiService ?: return unconfiguredFailure()
-        return executeApiCall {
+        return executeApiCall(defaultMethod = "POST", defaultPath = "/v1/free-access/tickets/redeem") {
             val res = api.redeemFreeAccessTicket(
                 RedeemTicketRequest(ticketCode = ticketCode.trim().uppercase(), deviceId = deviceId)
             )
@@ -519,7 +595,9 @@ class KangleiSanaRepository(
 
     suspend fun fetchMyTickets(deviceId: String): RepoResult<TicketsMeResponse> {
         val api = apiService ?: return unconfiguredFailure()
-        return executeApiCall { api.getMyTickets(deviceId = deviceId) }
+        return executeApiCall(defaultMethod = "GET", defaultPath = "/v1/tickets/me") {
+            api.getMyTickets(deviceId = deviceId)
+        }
     }
 
     private suspend fun persistAuth(res: AuthResponse): StoredSession {
@@ -563,32 +641,51 @@ class KangleiSanaRepository(
         unconfigured = true
     )
 
-    private suspend fun <T> executeApiCall(block: suspend () -> T): RepoResult<T> {
+    private suspend fun <T> executeApiCall(
+        defaultMethod: String = "REQUEST",
+        defaultPath: String = "/",
+        block: suspend () -> T
+    ): RepoResult<T> {
         return try {
             RepoResult.Success(block())
         } catch (e: RevokedSessionException) {
             RepoResult.Failure(e.message ?: "Access revoked.", requiresReauth = true)
         } catch (e: HttpException) {
-            val backendMsg = runCatching {
-                val raw = e.response()?.errorBody()?.string().orEmpty()
-                JSONObject(raw).optString("error").takeIf { it.isNotBlank() }
-            }.getOrNull()
+            val raw = runCatching { e.response()?.errorBody()?.string().orEmpty() }.getOrDefault("")
+            val json = runCatching { JSONObject(raw) }.getOrNull()
+            val backendMsg = json?.optString("error")?.takeIf { it.isNotBlank() }
+            val errorCode = json?.optString("code")?.takeIf { it.isNotBlank() } ?: "HTTP_${e.code()}"
+            val method = e.response()?.raw()?.request?.method ?: defaultMethod
+            // Encoded path strictly excludes host, credentials, headers, and query strings
+            val path = e.response()?.raw()?.request?.url?.encodedPath ?: defaultPath
+            val diag = ApiDiagnostic(
+                method = method,
+                endpointPath = path,
+                httpStatus = e.code(),
+                errorCode = errorCode
+            )
             when (e.code()) {
                 401 -> {
                     sessionStore.clear()
-                    RepoResult.Failure("Session expired or revoked.", requiresReauth = true)
+                    RepoResult.Failure("Session expired or revoked.", requiresReauth = true, diagnostic = diag)
                 }
-                403 -> RepoResult.Failure(backendMsg ?: "Access denied by BGMCloud policy (HTTP 403).")
-                404 -> RepoResult.Failure(backendMsg ?: "Requested item is unavailable (HTTP 404).")
-                409 -> RepoResult.Failure(backendMsg ?: "Request conflicted with current state (HTTP 409).")
-                410 -> RepoResult.Failure(backendMsg ?: "Requested ticket has expired (HTTP 410).")
-                423 -> RepoResult.Failure(backendMsg ?: "Feature disabled by administrator (HTTP 423).")
-                else -> RepoResult.Failure(backendMsg ?: "Backend error (HTTP ${e.code()}).")
+                403 -> RepoResult.Failure(backendMsg ?: "Access denied by BGMCloud policy (HTTP 403).", diagnostic = diag)
+                404 -> RepoResult.Failure(backendMsg ?: "Requested item is unavailable (HTTP 404).", diagnostic = diag)
+                409 -> RepoResult.Failure(backendMsg ?: "Request conflicted with current state (HTTP 409).", diagnostic = diag)
+                410 -> RepoResult.Failure(backendMsg ?: "Requested ticket has expired (HTTP 410).", diagnostic = diag)
+                423 -> RepoResult.Failure(backendMsg ?: "Feature disabled by administrator (HTTP 423).", diagnostic = diag)
+                else -> RepoResult.Failure(backendMsg ?: "Backend error (HTTP ${e.code()}).", diagnostic = diag)
             }
         } catch (e: IOException) {
-            RepoResult.Failure("Cannot reach BGMCloud backend. Verify HTTPS URL and network.")
+            RepoResult.Failure(
+                message = "Cannot reach BGMCloud backend. Verify HTTPS URL and network.",
+                diagnostic = ApiDiagnostic(method = defaultMethod, endpointPath = defaultPath, errorCode = "NETWORK_ERROR")
+            )
         } catch (t: Throwable) {
-            RepoResult.Failure(t.message ?: "Unexpected error.")
+            RepoResult.Failure(
+                message = t.message ?: "Unexpected error.",
+                diagnostic = ApiDiagnostic(method = defaultMethod, endpointPath = defaultPath, errorCode = "CLIENT_ERROR")
+            )
         }
     }
 
