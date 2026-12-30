@@ -69,6 +69,7 @@
     <string name="action_redeem_tickets">Redeem Tickets</string>
     <string name="action_watch_reward_ad">WATCH REWARDED AD</string>
     <string name="action_watch_ads_earn_tickets">Watch Ads to Earn Tickets</string>
+    <string name="free_loading_ad">Loading Ad…</string>
     <string name="free_access_title">FREE ACCESS</string>
     <string name="free_no_tickets_message">You have 0 saved tickets. Tap Watch Ads to Earn Tickets to earn 1 minute per completed rewarded ad.</string>
     <string name="action_go_to_free">GO TO FREE</string>

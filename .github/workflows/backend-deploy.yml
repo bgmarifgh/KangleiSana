@@ -46,7 +46,7 @@ jobs:
   deploy_neon:
     name: Deploy to Neon Functions (aws-ap-southeast-1)
     needs: verify
-    if: github.event_name == 'workflow_dispatch' && inputs.deploy_to_neon == true
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.deploy_to_neon == true)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -189,6 +189,24 @@ jobs:
           OWNER_CONTACT_URL: ${{ secrets.OWNER_CONTACT_URL }}
           UNITY_S2S_SECRET: ${{ secrets.UNITY_S2S_SECRET }}
         run: neon deploy --project-id "$NEON_PROJECT_ID" --env .env.deploy
+
+      - name: Verify deployed Neon Function endpoints (when BGMCLOUD_API_BASE_URL is configured)
+        if: ${{ env.HAS_BASE_URL == 'true' }}
+        env:
+          HAS_BASE_URL: ${{ secrets.BGMCLOUD_API_BASE_URL != '' }}
+          BGMCLOUD_API_BASE_URL: ${{ secrets.BGMCLOUD_API_BASE_URL }}
+        run: |
+          set +x
+          BASE="${BGMCLOUD_API_BASE_URL%/}"
+          HEALTH_CODE="$(curl -sS -o /dev/null -w "%{http_code}" "$BASE/health")"
+          echo "GET /health -> HTTP $HEALTH_CODE"
+          test "$HEALTH_CODE" = "200"
+          EARN_CODE="$(curl -sS -o /dev/null -w "%{http_code}" -X POST -H "Content-Type: application/json" -d '{}' "$BASE/v1/free-access/tickets/earn")"
+          echo "POST /v1/free-access/tickets/earn (empty payload probe) -> HTTP $EARN_CODE"
+          if [ "$EARN_CODE" = "404" ]; then
+            echo "::error::Deployed backend returned HTTP 404 for POST /v1/free-access/tickets/earn!"
+            exit 1
+          fi
 
       - name: Cleanup ephemeral env file
         if: always()

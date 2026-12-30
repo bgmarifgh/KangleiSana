@@ -312,11 +312,14 @@ data class EarnTicketRequest(
     val deviceId: String,
     val adUnitId: String,
     val completionToken: String,
+    val completed: Boolean = true,
+    val adState: String = "COMPLETED",
     val hmacSignature: String? = null
 )
 
 @JsonClass(generateAdapter = true)
 data class EarnTicketResponse(
+    val availableTickets: Int? = null,
     val issuedTicket: IssuedTicketDto,
     val summary: TicketSummaryDto = TicketSummaryDto(),
     val tickets: List<TicketRecordDto> = emptyList(),

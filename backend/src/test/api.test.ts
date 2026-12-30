@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { createApp, hashPassword, sha256Hex } from "../app.js";
 import type { DbQueryFn } from "../db.js";
+import { createNeonFetchHandler } from "../neon-function.js";
 import {
   clampPresignTtl,
   classifyMediaKind,
@@ -78,7 +80,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     reward_minutes: number;
     status: string;
   }>;
-  let rewardCompletions: Set<string>;
+  let rewardCompletions: Map<string, string>;
   let accessTickets: Array<{
     id: string;
     ticket_code_hash: string;
@@ -186,7 +188,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     offlineAuths = [];
     rewardTokens = [];
     ticketBatches = [];
-    rewardCompletions = new Set();
+    rewardCompletions = new Map();
     accessTickets = [];
     controls = {
       app_access_enabled: true,
@@ -483,10 +485,19 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     }
     if (q.startsWith("SELECT completion_hash FROM ks_reward_completions WHERE completion_hash = $1")) {
       const h = String(params[0]);
-      return { rows: (rewardCompletions.has(h) ? [{ completion_hash: h }] : []) as never[] };
+      const verifiedVia = rewardCompletions.get(h);
+      if (!verifiedVia) return { rows: [] };
+      if (q.includes("verified_via = 'S2S_HMAC'") && verifiedVia !== "S2S_HMAC") {
+        return { rows: [] };
+      }
+      return { rows: [{ completion_hash: h }] as never[] };
     }
     if (q.startsWith("INSERT INTO ks_reward_completions")) {
-      rewardCompletions.add(String(params[0]));
+      const hash = String(params[0]);
+      const via = typeof params[3] === "string" ? params[3] : q.includes("'S2S_HMAC'") ? "S2S_HMAC" : "CALLBACK_PROOF";
+      if (!(q.includes("ON CONFLICT DO NOTHING") && rewardCompletions.has(hash))) {
+        rewardCompletions.set(hash, via);
+      }
       return { rows: [] };
     }
     if (q.startsWith("UPDATE ks_ticket_batches SET completed_ads = $1")) {
@@ -1458,13 +1469,16 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
           deviceId,
           adUnitId: "Rewarded_Android",
           completionToken: `dyn-tok-${i}`,
+          completed: true,
         }),
       });
-      assert.equal(earnRes.status, 201);
+      assert.equal(earnRes.status, 200);
       const earned = (await earnRes.json()) as {
+        availableTickets: number;
         issuedTicket: { rewardMinutes: number };
         summary: { available: number; availableMinutes: number };
       };
+      assert.equal(earned.availableTickets, i);
       assert.equal(earned.issuedTicket.rewardMinutes, 1);
       assert.equal(earned.summary.available, i);
       assert.equal(earned.summary.availableMinutes, i);
@@ -1579,5 +1593,106 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     assert.equal(missingJson.code, "ENDPOINT_NOT_FOUND");
     assert.equal(missingJson.path, "/v1/does-not-exist");
     assert.equal(missingJson.method, "POST");
+  });
+
+  it("supports Neon fetch gateway prefixes and enforces earn completion, session, and S2S checks", async () => {
+    resetState(true);
+    const deviceId = "device-neon-fetch-earn-999";
+    const s2sSecret = "test-unity-s2s-secret-2026";
+    const testApp = createApp({
+      dbQuery: fakeQuery,
+      storage: fakeStorage,
+      env: {
+        NEON_DATABASE_URL: `postgresql://user:${dummyEnvSecret}@ep-test.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`,
+        BGMCLOUD_API_SECRET: dummyEnvSecret,
+        AUTH_SESSION_SECRET: dummyEnvSecret,
+        ADMIN_BOOTSTRAP_CODE: bootstrapCode,
+        UNITY_S2S_SECRET: s2sSecret,
+      },
+    });
+    const fetchHandler = createNeonFetchHandler(testApp);
+
+    // 1. Gateway prefix normalization (/bgmcloudapi and /functions/bgmcloudapi) works for /health and /v1/...
+    const healthRes = await fetchHandler(new Request("https://neon.example.com/bgmcloudapi/health"));
+    assert.equal(healthRes.status, 200);
+
+    // 2. Rejects explicit invalid Bearer token with 401 instead of silently issuing guest ticket
+    const badAuthRes = await fetchHandler(
+      new Request("https://neon.example.com/functions/bgmcloudapi/v1/free-access/tickets/earn", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer invalid-expired-token",
+        },
+        body: JSON.stringify({
+          deviceId,
+          adUnitId: "Rewarded_Android",
+          completionToken: "tok-bad-auth",
+        }),
+      })
+    );
+    assert.equal(badAuthRes.status, 401);
+
+    // 3. Rejects incomplete rewarded ad callbacks with 400
+    const skippedRes = await fetchHandler(
+      new Request("https://neon.example.com/bgmcloudapi/v1/free-access/tickets/earn", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          deviceId,
+          adUnitId: "Rewarded_Android",
+          completionToken: "tok-skipped-1",
+          completed: false,
+          adState: "SKIPPED",
+        }),
+      })
+    );
+    assert.equal(skippedRes.status, 400);
+    const skippedJson = (await skippedRes.json()) as { code: string };
+    assert.equal(skippedJson.code, "AD_NOT_COMPLETED");
+
+    // 4. Rejects missing S2S HMAC signature when UNITY_S2S_SECRET is configured
+    const unsignedRes = await fetchHandler(
+      new Request("https://neon.example.com/bgmcloudapi/v1/free-access/tickets/earn", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          deviceId,
+          adUnitId: "Rewarded_Android",
+          completionToken: "oid-s2s-001",
+        }),
+      })
+    );
+    assert.equal(unsignedRes.status, 403);
+    const unsignedJson = (await unsignedRes.json()) as { code: string };
+    assert.equal(unsignedJson.code, "INVALID_S2S_SIGNATURE");
+
+    // 5. Unity S2S GET callback registers verified completion -> subsequent /earn returns HTTP 200 and 1 ticket
+    const oid = "oid-s2s-001";
+    const s2sSig = crypto.createHmac("sha256", s2sSecret).update(`Rewarded_Android:${oid}`, "utf8").digest("hex");
+    const s2sRes = await fetchHandler(
+      new Request(
+        `https://neon.example.com/bgmcloudapi/v1/free-access/unity-s2s?sid=Rewarded_Android&oid=${encodeURIComponent(oid)}&hmac=${s2sSig}`
+      )
+    );
+    assert.equal(s2sRes.status, 200);
+
+    const earnAfterS2s = await fetchHandler(
+      new Request("https://neon.example.com/bgmcloudapi/v1/free-access/tickets/earn", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          deviceId,
+          adUnitId: "Rewarded_Android",
+          completionToken: oid,
+          completed: true,
+          adState: "COMPLETED",
+        }),
+      })
+    );
+    assert.equal(earnAfterS2s.status, 200);
+    const earnJson = (await earnAfterS2s.json()) as { availableTickets: number; verifiedVia: string };
+    assert.equal(earnJson.availableTickets, 1);
+    assert.equal(earnJson.verifiedVia, "S2S_HMAC");
   });
 });

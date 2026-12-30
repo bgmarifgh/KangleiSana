@@ -78,6 +78,13 @@ class MediaAndSpeedAndTimerTest {
         assertEquals(0, diag.bannerNoFillCount)
         assertEquals("NONE", diag.lastBannerErrorCode)
         assertEquals("NONE", diag.lastBannerResult)
+        assertEquals("NONE", diag.lastRewardedCallback)
+        assertEquals(0, diag.rewardedCompletedCount)
+        assertEquals(0, diag.rewardedSkippedCount)
+        assertEquals("NONE", diag.lastTicketEndpoint)
+        assertEquals(null, diag.lastTicketHttpStatus)
+        assertEquals("NONE", diag.lastTicketResponse)
+        assertEquals(0, diag.duplicateCallbackRejectedCount)
     }
 
     @Test

@@ -9,27 +9,33 @@ const app = createApp();
  * Bridges standard Web Fetch Request/Response directly into the Express app
  * without opening a listening TCP port or duplicating route/auth logic.
  */
-export async function handleFetch(request: Request): Promise<Response> {
-  const url = new URL(request.url);
-  const normalizedPath = url.pathname.replace(/^\/bgmcloudapi(?=\/(?:v1\/|health(?:$|\/)))/i, "") || "/";
-  const bodyBuffer =
-    request.method === "GET" || request.method === "HEAD"
-      ? undefined
-      : Buffer.from(await request.arrayBuffer());
+export function createNeonFetchHandler(expressApp: ReturnType<typeof createApp> = app) {
+  return async function handleFetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const collapsedPath = url.pathname.replace(/^\/{2,}/, "/");
+    const normalizedPath =
+      collapsedPath.replace(/^\/(?:(?:functions\/)?bgmcloudapi|api)(?=\/(?:v1\/|health(?:$|\/)))/i, "") || "/";
+    const bodyBuffer =
+      request.method === "GET" || request.method === "HEAD"
+        ? undefined
+        : Buffer.from(await request.arrayBuffer());
 
-  return new Promise<Response>((resolve, reject) => {
-    const socket = new Socket();
-    const req = new http.IncomingMessage(socket);
-    req.method = request.method;
-    req.url = `${normalizedPath}${url.search}`;
-    req.headers = {};
-    request.headers.forEach((value, key) => {
-      req.headers[key.toLowerCase()] = value;
-    });
-    if (bodyBuffer) {
-      req.push(bodyBuffer);
-    }
-    req.push(null);
+    return new Promise<Response>((resolve, reject) => {
+      const socket = new Socket();
+      const req = new http.IncomingMessage(socket);
+      req.method = request.method;
+      req.url = `${normalizedPath}${url.search}`;
+      req.headers = {};
+      request.headers.forEach((value, key) => {
+        req.headers[key.toLowerCase()] = value;
+      });
+      if (bodyBuffer && bodyBuffer.length > 0 && !req.headers["content-length"]) {
+        req.headers["content-length"] = String(bodyBuffer.length);
+      }
+      if (bodyBuffer) {
+        req.push(bodyBuffer);
+      }
+      req.push(null);
 
     const res = new http.ServerResponse(req);
     const chunks: Buffer[] = [];
@@ -66,12 +72,15 @@ export async function handleFetch(request: Request): Promise<Response> {
       return res;
     }) as typeof res.end;
 
-    res.on("error", reject);
-    // Delegate directly to Express app handler without binding a TCP socket
-    void origWrite;
-    void origEnd;
-    app(req, res);
-  });
+      res.on("error", reject);
+      // Delegate directly to Express app handler without binding a TCP socket
+      void origWrite;
+      void origEnd;
+      expressApp(req, res);
+    });
+  };
 }
+
+export const handleFetch = createNeonFetchHandler(app);
 
 export default { fetch: handleFetch };

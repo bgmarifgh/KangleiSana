@@ -1427,10 +1427,71 @@ export function createApp(deps: AppDependencies = {}): Express {
     };
   }
 
+  // Optional Unity Ads Server-to-Server (S2S) callback receiver (signed with UNITY_S2S_SECRET)
+  app.get("/v1/free-access/unity-s2s", async (req, res) => {
+    try {
+      const s2sSecret = env.UNITY_S2S_SECRET?.trim() ?? "";
+      if (!s2sSecret) {
+        res.status(403).json({ error: "S2S verification is not configured.", code: "S2S_NOT_CONFIGURED" });
+        return;
+      }
+      const adUnitId = typeof req.query.sid === "string" ? req.query.sid.trim() : "";
+      const oid = typeof req.query.oid === "string" ? req.query.oid.trim() : "";
+      const hmac = typeof req.query.hmac === "string" ? req.query.hmac.trim() : "";
+      if (!adUnitId || !oid || !hmac || oid.length > 512) {
+        res.status(400).json({ error: "Invalid Unity S2S callback parameters.", code: "INVALID_S2S_PARAMS" });
+        return;
+      }
+      const expected = crypto
+        .createHmac("sha256", s2sSecret)
+        .update(`${adUnitId}:${oid}`, "utf8")
+        .digest("hex");
+      if (!timingSafeEqualStrings(hmac.toLowerCase(), expected.toLowerCase())) {
+        res.status(403).json({ error: "Invalid Unity S2S HMAC signature.", code: "INVALID_S2S_SIGNATURE" });
+        return;
+      }
+      const s2sProofHash = sha256Hex(`s2s:${adUnitId}:${oid}`);
+      const batchId = crypto.randomUUID();
+      await dbQuery(
+        `INSERT INTO ks_ticket_batches
+           (id, user_id, device_id_hash, package_id, required_ads, completed_ads, reward_minutes, status)
+         VALUES ($1, NULL, $2, 'PACK_1', 1, 1, 1, 'COMPLETED')`,
+        [batchId, sha256Hex("unity_s2s_webhook")]
+      );
+      await dbQuery(
+        `INSERT INTO ks_reward_completions (completion_hash, batch_id, ad_unit_id, verified_via)
+         VALUES ($1, $2, $3, 'S2S_HMAC')
+         ON CONFLICT DO NOTHING`,
+        [s2sProofHash, batchId, adUnitId]
+      );
+      res.status(200).json({ ok: true, oid });
+    } catch (err) {
+      console.error("Unity S2S callback error", err instanceof Error ? err.message : "unknown");
+      res.status(500).json({ error: "Unable to process S2S callback", code: "S2S_ERROR" });
+    }
+  });
+
   // Dynamic FREE access: 1 completed rewarded ad = 1 ticket (1 minute). Zero fixed packages required.
   app.post("/v1/free-access/tickets/earn", async (req, res) => {
     try {
+      const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
+      const auth = await tryResolveOptionalAuth(req);
+      if (authHeader && !auth) {
+        res.status(401).json({
+          error: "Session expired or revoked.",
+          code: "INVALID_SESSION",
+        });
+        return;
+      }
+
       const controls = await getControls();
+      if (!controls.appAccessEnabled && auth?.role !== "ADMIN") {
+        res.status(423).json({
+          error: "Application access is currently disabled by administrator.",
+          code: "APP_ACCESS_DISABLED",
+        });
+        return;
+      }
       if (!controls.rewardedAdsEnabled) {
         res.status(423).json({
           error: "Rewarded ads are currently disabled by administrator.",
@@ -1443,8 +1504,26 @@ export function createApp(deps: AppDependencies = {}): Express {
       const adUnitId = typeof req.body?.adUnitId === "string" ? req.body.adUnitId.trim() : "";
       const completionToken = typeof req.body?.completionToken === "string" ? req.body.completionToken.trim() : "";
       const hmacSignature = typeof req.body?.hmacSignature === "string" ? req.body.hmacSignature.trim() : "";
+      const completedFlag = req.body?.completed;
+      const adState = typeof req.body?.adState === "string" ? req.body.adState.trim().toUpperCase() : "";
 
-      if (!isValidDeviceId(rawDeviceId) || !adUnitId || !completionToken || completionToken.length > 512) {
+      if (completedFlag === false || (adState && adState !== "COMPLETED")) {
+        res.status(400).json({
+          error: "Only completed rewarded advertisements earn tickets.",
+          code: "AD_NOT_COMPLETED",
+        });
+        return;
+      }
+
+      if (
+        !isValidDeviceId(rawDeviceId) ||
+        !adUnitId ||
+        adUnitId.length > 128 ||
+        !completionToken ||
+        completionToken.length < 4 ||
+        completionToken.length > 512 ||
+        /\s/.test(completionToken)
+      ) {
         res.status(400).json({
           error: "Valid deviceId, adUnitId, and completionToken are required.",
           code: "INVALID_REWARD_PAYLOAD",
@@ -1459,12 +1538,21 @@ export function createApp(deps: AppDependencies = {}): Express {
           .createHmac("sha256", s2sSecret)
           .update(`${adUnitId}:${completionToken}`, "utf8")
           .digest("hex");
-        if (!hmacSignature || !timingSafeEqualStrings(hmacSignature.toLowerCase(), expected.toLowerCase())) {
-          res.status(403).json({
-            error: "Reward verification signature rejected.",
-            code: "INVALID_S2S_SIGNATURE",
-          });
-          return;
+        const hasValidHmac =
+          Boolean(hmacSignature) && timingSafeEqualStrings(hmacSignature.toLowerCase(), expected.toLowerCase());
+        if (!hasValidHmac) {
+          const s2sProofHash = sha256Hex(`s2s:${adUnitId}:${completionToken}`);
+          const s2sPreVerified = await dbQuery<{ completion_hash: string }>(
+            "SELECT completion_hash FROM ks_reward_completions WHERE completion_hash = $1 AND verified_via = 'S2S_HMAC' LIMIT 1",
+            [s2sProofHash]
+          );
+          if (!s2sPreVerified.rows[0]) {
+            res.status(403).json({
+              error: "Reward verification signature rejected.",
+              code: "INVALID_S2S_SIGNATURE",
+            });
+            return;
+          }
         }
         verifiedVia = "S2S_HMAC";
       }
@@ -1482,7 +1570,6 @@ export function createApp(deps: AppDependencies = {}): Express {
         return;
       }
 
-      const auth = await tryResolveOptionalAuth(req);
       const deviceHash = sha256Hex(rawDeviceId);
       const batchId = crypto.randomUUID();
       const ticketId = crypto.randomUUID();
@@ -1513,7 +1600,8 @@ export function createApp(deps: AppDependencies = {}): Express {
       );
 
       const state = await loadTicketSummary(auth, deviceHash);
-      res.status(201).json({
+      res.status(200).json({
+        availableTickets: state.summary.available,
         issuedTicket: {
           id: ticketId,
           ticketCode: rawCode,

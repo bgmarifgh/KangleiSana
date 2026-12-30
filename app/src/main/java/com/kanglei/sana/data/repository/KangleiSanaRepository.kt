@@ -135,7 +135,8 @@ class KangleiSanaRepository(
     private val database: KangleiSanaDatabase,
     private val sessionStore: SessionTokenStore,
     private val encryptedStorage: EncryptedMediaStorage,
-    private val apiService: BgmCloudApiService?
+    private val apiService: BgmCloudApiService?,
+    private val backendConfiguredOverride: Boolean? = null
 ) {
     private val catalogDao = database.catalogDao()
     private val watchedDao = database.watchedHistoryDao()
@@ -145,7 +146,7 @@ class KangleiSanaRepository(
     private val mediaMimeCache = ConcurrentHashMap<String, Pair<String?, String?>>()
 
     val isBackendConfigured: Boolean
-        get() = apiService != null && BackendConfig.isBackendConfigured()
+        get() = backendConfiguredOverride ?: (apiService != null && BackendConfig.isBackendConfigured())
 
     fun getMediaKindFor(video: CachedVideoEntity): MediaKind {
         val meta = mediaMimeCache[video.id]
@@ -530,7 +531,9 @@ class KangleiSanaRepository(
                 EarnTicketRequest(
                     deviceId = deviceId,
                     adUnitId = adUnitId,
-                    completionToken = completionToken
+                    completionToken = completionToken,
+                    completed = true,
+                    adState = "COMPLETED"
                 )
             )
         }
@@ -657,7 +660,8 @@ class KangleiSanaRepository(
             val errorCode = json?.optString("code")?.takeIf { it.isNotBlank() } ?: "HTTP_${e.code()}"
             val method = e.response()?.raw()?.request?.method ?: defaultMethod
             // Encoded path strictly excludes host, credentials, headers, and query strings
-            val path = e.response()?.raw()?.request?.url?.encodedPath ?: defaultPath
+            val rawPath = e.response()?.raw()?.request?.url?.encodedPath
+            val path = rawPath?.takeIf { it.isNotBlank() && (it != "/" || defaultPath == "/") } ?: defaultPath
             val diag = ApiDiagnostic(
                 method = method,
                 endpointPath = path,

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -53,8 +54,6 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
-import com.kanglei.sana.ads.AdRewardOutcome
-import com.kanglei.sana.ads.UnityAdsManager
 import com.kanglei.sana.core.config.ConfigReadiness
 import com.kanglei.sana.core.security.AccessTimerClock
 import com.kanglei.sana.data.remote.TicketSummaryDto
@@ -81,17 +80,14 @@ fun AuthScreen(
     configReadiness: ConfigReadiness,
     flagSecureActive: Boolean,
     ownerContactDestination: String?,
-    rewardedAdsEnabled: Boolean,
-    adsManager: UnityAdsManager,
     ticketSummary: TicketSummaryDto,
     freeAccessLoading: Boolean,
     freeAccessStatus: String?,
     freeAccessError: String?,
-    freeAccessDiagnostic: String?,
     tempAccessRemainingMs: Long,
     onLogin: (identifier: String, password: String) -> Unit,
     onSecretCode: (code: String) -> Unit,
-    onFreeAdOutcome: (AdRewardOutcome) -> Unit,
+    onWatchAds: (Activity) -> Unit,
     onRedeemAvailable: () -> Unit,
     onRefreshTickets: () -> Unit
 ) {
@@ -364,14 +360,29 @@ fun AuthScreen(
                         }
 
                         if (freeAccessLoading) {
-                            Box(
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp)
-                                    .border(1.5.dp, CrimsonDeep),
-                                contentAlignment = Alignment.Center
+                                    .border(1.5.dp, CrimsonDeep)
+                                    .padding(horizontal = 16.dp)
+                                    .testTag("free_watch_ad_loading"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
                             ) {
-                                CircularProgressIndicator(color = CrimsonDeep, strokeWidth = 2.dp)
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = CrimsonDeep,
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = stringResource(R.string.free_loading_ad),
+                                    fontFamily = MonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = CrimsonDeep,
+                                    modifier = Modifier.padding(start = 10.dp)
+                                )
                             }
                         } else {
                             CrimsonActionButton(
@@ -381,28 +392,24 @@ fun AuthScreen(
                                 enabled = activity != null,
                                 onClick = {
                                     if (activity != null) {
-                                        adsManager.showRewardedAd(
-                                            activity = activity,
-                                            enabledByBackend = rewardedAdsEnabled,
-                                            onResult = onFreeAdOutcome
-                                        )
+                                        onWatchAds(activity)
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                                 testTag = "free_watch_ad_button"
                             )
+                        }
 
-                            if (availableCount > 0) {
-                                CrimsonActionButton(
-                                    label = redeemLabel,
-                                    icon = Icons.Default.ConfirmationNumber,
-                                    filled = false,
-                                    enabled = true,
-                                    onClick = onRedeemAvailable,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    testTag = "free_redeem_available_button"
-                                )
-                            }
+                        if (availableCount > 0) {
+                            CrimsonActionButton(
+                                label = redeemLabel,
+                                icon = Icons.Default.ConfirmationNumber,
+                                filled = false,
+                                enabled = !freeAccessLoading,
+                                onClick = onRedeemAvailable,
+                                modifier = Modifier.fillMaxWidth(),
+                                testTag = "free_redeem_available_button"
+                            )
                         }
 
                         if (!freeAccessStatus.isNullOrBlank()) {
@@ -422,12 +429,11 @@ fun AuthScreen(
                         }
 
                         if (!freeAccessError.isNullOrBlank()) {
-                            Column(
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .border(1.5.dp, CrimsonDeep)
-                                    .padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    .padding(10.dp)
                             ) {
                                 Text(
                                     text = freeAccessError,
@@ -435,15 +441,6 @@ fun AuthScreen(
                                     color = CrimsonDeep,
                                     modifier = Modifier.testTag("free_access_error")
                                 )
-                                if (!freeAccessDiagnostic.isNullOrBlank()) {
-                                    Text(
-                                        text = freeAccessDiagnostic,
-                                        fontFamily = MonoFontFamily,
-                                        fontSize = 9.sp,
-                                        color = CrimsonDeep,
-                                        modifier = Modifier.testTag("free_access_diagnostic")
-                                    )
-                                }
                             }
                         }
                     }

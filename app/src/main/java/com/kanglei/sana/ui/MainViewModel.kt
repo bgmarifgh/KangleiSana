@@ -1,5 +1,7 @@
 package com.kanglei.sana.ui
 
+import android.app.Activity
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -7,7 +9,6 @@ import com.kanglei.sana.ads.AdRewardOutcome
 import com.kanglei.sana.ads.UnityAdsManager
 import com.kanglei.sana.core.config.BackendConfig
 import com.kanglei.sana.core.config.ConfigReadiness
-import android.os.SystemClock
 import com.kanglei.sana.core.config.DeviceIdStore
 import com.kanglei.sana.core.config.HomeLayoutMode
 import com.kanglei.sana.core.config.HomePreferencesStore
@@ -295,11 +296,17 @@ class MainViewModel(
                     }
                 }
                 is RepoResult.Failure -> {
+                    adsManager.recordRewardedEndpointResult(
+                        endpointPath = res.diagnostic?.endpointPath ?: "/v1/tickets/me",
+                        httpStatus = res.diagnostic?.httpStatus,
+                        summary = res.diagnostic?.errorCode ?: "REQUEST_FAILED",
+                        errorCode = res.diagnostic?.errorCode
+                    )
                     if (surfaceErrors) {
                         _uiState.update {
                             it.copy(
-                                freeAccessError = res.message,
-                                freeAccessDiagnostic = res.diagnostic?.formatSafe()
+                                freeAccessError = formatSafeFreeAccessUserError(res, "refresh"),
+                                freeAccessDiagnostic = null
                             )
                         }
                     }
@@ -410,6 +417,46 @@ class MainViewModel(
         }
     }
 
+    fun watchFreeAccessAd(activity: Activity) {
+        if (_uiState.value.freeAccessLoading) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    freeAccessLoading = true,
+                    freeAccessError = null,
+                    freeAccessDiagnostic = null,
+                    freeAccessStatus = null
+                )
+            }
+            try {
+                when (
+                    val outcome = adsManager.watchRewardedAdWhenReady(
+                        activity = activity,
+                        enabledByBackend = controls.value.rewardedAdsEnabled
+                    )
+                ) {
+                    is AdRewardOutcome.SkippedOrFailed -> {
+                        _uiState.update {
+                            it.copy(
+                                freeAccessError = outcome.reason,
+                                freeAccessDiagnostic = null,
+                                freeAccessStatus = null
+                            )
+                        }
+                    }
+                    is AdRewardOutcome.VerifiedCompletion -> {
+                        claimFreeAccessTicketAfterCompletion(
+                            adUnitId = outcome.adUnitId,
+                            completionToken = outcome.completionToken
+                        )
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(freeAccessLoading = false) }
+            }
+        }
+    }
+
     fun handleFreeAccessAdOutcome(outcome: AdRewardOutcome) {
         when (outcome) {
             is AdRewardOutcome.SkippedOrFailed -> {
@@ -418,33 +465,13 @@ class MainViewModel(
                         freeAccessLoading = false,
                         freeAccessError = outcome.reason,
                         freeAccessDiagnostic = null,
-                        freeAccessStatus = "Incomplete or unavailable ads never earn tickets."
+                        freeAccessStatus = null
                     )
                 }
             }
             is AdRewardOutcome.VerifiedCompletion -> {
-                if (!repository.isBackendConfigured) {
-                    _uiState.update {
-                        it.copy(
-                            freeAccessLoading = false,
-                            freeAccessError = "BGMCloud backend URL is not configured.",
-                            freeAccessDiagnostic = null
-                        )
-                    }
-                    return
-                }
+                if (_uiState.value.freeAccessLoading) return
                 viewModelScope.launch {
-                    val deviceId = getDeviceId()
-                    if (deviceId.isNullOrBlank()) {
-                        _uiState.update {
-                            it.copy(
-                                freeAccessLoading = false,
-                                freeAccessError = "Unable to initialize device identifier.",
-                                freeAccessDiagnostic = null
-                            )
-                        }
-                        return@launch
-                    }
                     _uiState.update {
                         it.copy(
                             freeAccessLoading = true,
@@ -452,47 +479,139 @@ class MainViewModel(
                             freeAccessDiagnostic = null
                         )
                     }
-                    when (
-                        val res = repository.earnFreeAccessTicket(
-                            deviceId = deviceId,
+                    try {
+                        claimFreeAccessTicketAfterCompletion(
                             adUnitId = outcome.adUnitId,
                             completionToken = outcome.completionToken
                         )
-                    ) {
-                        is RepoResult.Success -> {
-                            _uiState.update {
-                                it.copy(
-                                    freeAccessLoading = false,
-                                    activeBatch = null,
-                                    latestIssuedTicket = res.data.issuedTicket,
-                                    ticketSummary = res.data.summary,
-                                    ticketHistory = res.data.tickets,
-                                    freeAccessError = null,
-                                    freeAccessDiagnostic = null,
-                                    freeAccessStatus = "1 ticket earned (1 minute). Saved Tickets: ${res.data.summary.available}"
-                                )
-                            }
-                        }
-                        is RepoResult.Failure -> {
-                            _uiState.update {
-                                it.copy(
-                                    freeAccessLoading = false,
-                                    freeAccessError = res.message,
-                                    freeAccessDiagnostic = res.diagnostic?.formatSafe()
-                                )
-                            }
-                        }
+                    } finally {
+                        _uiState.update { it.copy(freeAccessLoading = false) }
                     }
                 }
             }
         }
     }
 
-    fun redeemAvailableTickets() {
+    private suspend fun claimFreeAccessTicketAfterCompletion(
+        adUnitId: String,
+        completionToken: String
+    ) {
         if (!repository.isBackendConfigured) {
+            adsManager.recordRewardedEndpointResult(
+                endpointPath = "/v1/free-access/tickets/earn",
+                httpStatus = null,
+                summary = "BACKEND_NOT_CONFIGURED",
+                errorCode = "UNCONFIGURED"
+            )
             _uiState.update {
                 it.copy(
-                    freeAccessError = "BGMCloud backend URL is not configured.",
+                    freeAccessLoading = false,
+                    freeAccessError = "Ticket service is temporarily unavailable. Please try again.",
+                    freeAccessDiagnostic = null
+                )
+            }
+            return
+        }
+        val deviceId = getDeviceId()
+        if (deviceId.isNullOrBlank()) {
+            adsManager.recordRewardedEndpointResult(
+                endpointPath = "/v1/free-access/tickets/earn",
+                httpStatus = null,
+                summary = "DEVICE_ID_UNAVAILABLE",
+                errorCode = "DEVICE_ID_UNAVAILABLE"
+            )
+            _uiState.update {
+                it.copy(
+                    freeAccessLoading = false,
+                    freeAccessError = "Unable to prepare access on this device. Please try again.",
+                    freeAccessDiagnostic = null
+                )
+            }
+            return
+        }
+        when (
+            val res = repository.earnFreeAccessTicket(
+                deviceId = deviceId,
+                adUnitId = adUnitId,
+                completionToken = completionToken
+            )
+        ) {
+            is RepoResult.Success -> {
+                val available = res.data.availableTickets ?: res.data.summary.available
+                adsManager.recordRewardedEndpointResult(
+                    endpointPath = "/v1/free-access/tickets/earn",
+                    httpStatus = 200,
+                    summary = "ISSUED_1_TICKET (saved=$available)",
+                    errorCode = null
+                )
+                _uiState.update {
+                    it.copy(
+                        freeAccessLoading = false,
+                        activeBatch = null,
+                        latestIssuedTicket = res.data.issuedTicket,
+                        ticketSummary = res.data.summary.copy(available = available),
+                        ticketHistory = res.data.tickets,
+                        freeAccessError = null,
+                        freeAccessDiagnostic = null,
+                        freeAccessStatus = "1 ticket earned (1 minute). Saved Tickets: $available"
+                    )
+                }
+            }
+            is RepoResult.Failure -> {
+                adsManager.recordRewardedEndpointResult(
+                    endpointPath = res.diagnostic?.endpointPath ?: "/v1/free-access/tickets/earn",
+                    httpStatus = res.diagnostic?.httpStatus,
+                    summary = res.diagnostic?.errorCode ?: "REQUEST_FAILED",
+                    errorCode = res.diagnostic?.errorCode
+                )
+                _uiState.update {
+                    it.copy(
+                        freeAccessLoading = false,
+                        freeAccessError = formatSafeFreeAccessUserError(res, "earn"),
+                        freeAccessDiagnostic = null
+                    )
+                }
+            }
+        }
+    }
+
+    private fun formatSafeFreeAccessUserError(failure: RepoResult.Failure, action: String): String {
+        val code = failure.diagnostic?.errorCode
+        val status = failure.diagnostic?.httpStatus
+        return when {
+            code == "DUPLICATE_REWARD_CALLBACK" || (action == "earn" && status == 409) ->
+                "This advertisement reward was already claimed."
+            action == "redeem" && (code == "NO_AVAILABLE_TICKETS" || status == 409) ->
+                "No saved tickets available to redeem."
+            status == 423 ->
+                "Rewarded access is temporarily unavailable."
+            status == 401 ->
+                "Session expired. Please try again."
+            code == "AD_NOT_COMPLETED" ->
+                "Only completed advertisements earn tickets."
+            code == "NETWORK_ERROR" ->
+                "Connection unavailable. Please check your internet and try again."
+            action == "earn" ->
+                "Unable to claim reward ticket right now. Please try again."
+            action == "redeem" ->
+                "Unable to redeem tickets right now. Please try again."
+            else ->
+                "Unable to load ticket balance right now."
+        }
+    }
+
+    fun redeemAvailableTickets() {
+        if (_uiState.value.freeAccessLoading) return
+        if (!repository.isBackendConfigured) {
+            adsManager.recordRewardedEndpointResult(
+                endpointPath = "/v1/free-access/tickets/redeem-available",
+                httpStatus = null,
+                summary = "BACKEND_NOT_CONFIGURED",
+                errorCode = "UNCONFIGURED"
+            )
+            _uiState.update {
+                it.copy(
+                    freeAccessError = "Ticket service is temporarily unavailable. Please try again.",
                     freeAccessDiagnostic = null
                 )
             }
@@ -503,7 +622,7 @@ class MainViewModel(
             if (deviceId.isNullOrBlank()) {
                 _uiState.update {
                     it.copy(
-                        freeAccessError = "Unable to initialize device identifier.",
+                        freeAccessError = "Unable to prepare access on this device. Please try again.",
                         freeAccessDiagnostic = null
                     )
                 }
@@ -519,6 +638,12 @@ class MainViewModel(
             when (val res = repository.redeemAvailableTickets(deviceId = deviceId)) {
                 is RepoResult.Success -> {
                     val redeemed = res.data
+                    adsManager.recordRewardedEndpointResult(
+                        endpointPath = "/v1/free-access/tickets/redeem-available",
+                        httpStatus = 200,
+                        summary = "REDEEMED_${redeemed.redeemedCount}_TICKETS (${redeemed.rewardMinutes}m)",
+                        errorCode = null
+                    )
                     val deadline = AccessTimerClock.createDeadline(
                         expiresAtEpochMs = redeemed.session.expiresAtEpochMs,
                         serverTimeEpochMs = redeemed.serverTimeEpochMs,
@@ -552,11 +677,17 @@ class MainViewModel(
                     refreshTickets()
                 }
                 is RepoResult.Failure -> {
+                    adsManager.recordRewardedEndpointResult(
+                        endpointPath = res.diagnostic?.endpointPath ?: "/v1/free-access/tickets/redeem-available",
+                        httpStatus = res.diagnostic?.httpStatus,
+                        summary = res.diagnostic?.errorCode ?: "REQUEST_FAILED",
+                        errorCode = res.diagnostic?.errorCode
+                    )
                     _uiState.update {
                         it.copy(
                             freeAccessLoading = false,
-                            freeAccessError = res.message,
-                            freeAccessDiagnostic = res.diagnostic?.formatSafe()
+                            freeAccessError = formatSafeFreeAccessUserError(res, "redeem"),
+                            freeAccessDiagnostic = null
                         )
                     }
                 }

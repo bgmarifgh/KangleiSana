@@ -236,7 +236,25 @@ fun SystemScreen(
                     )
                 }
                 Text(
-                    text = "REWARDED: ${unityDiagnostics.rewardedState}",
+                    text = "REWARDED LOAD: ${unityDiagnostics.rewardedState}",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    color = CrimsonDeep
+                )
+                Text(
+                    text = "REWARDED CALLBACK: ${unityDiagnostics.lastRewardedCallback} · COMPLETED: ${unityDiagnostics.rewardedCompletedCount} · SKIP/FAIL: ${unityDiagnostics.rewardedSkippedCount}",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    color = CrimsonDeep
+                )
+                Text(
+                    text = "TICKET ENDPOINT: ${unityDiagnostics.lastTicketEndpoint} · HTTP: ${unityDiagnostics.lastTicketHttpStatus?.toString() ?: "NONE"}",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    color = CrimsonDeep
+                )
+                Text(
+                    text = "REWARD RESPONSE: ${unityDiagnostics.lastTicketResponse} · DUPLICATES REJECTED: ${unityDiagnostics.duplicateCallbackRejectedCount}",
                     fontFamily = MonoFontFamily,
                     fontSize = 10.sp,
                     color = CrimsonDeep

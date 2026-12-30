@@ -40,12 +40,17 @@ import com.unity3d.ads.UnityAdsShowOptions
 import com.unity3d.services.banners.BannerErrorInfo
 import com.unity3d.services.banners.BannerView
 import com.unity3d.services.banners.UnityBannerSize
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 sealed interface AdRewardOutcome {
     data class VerifiedCompletion(val adUnitId: String, val completionToken: String) : AdRewardOutcome
@@ -60,6 +65,13 @@ data class UnityAdsDiagnostics(
     val initError: String? = null,
     val rewardedState: String = "IDLE",
     val lastRewardedError: String? = null,
+    val lastRewardedCallback: String = "NONE",
+    val rewardedCompletedCount: Int = 0,
+    val rewardedSkippedCount: Int = 0,
+    val lastTicketEndpoint: String = "NONE",
+    val lastTicketHttpStatus: Int? = null,
+    val lastTicketResponse: String = "NONE",
+    val duplicateCallbackRejectedCount: Int = 0,
     val bannerState: String = "IDLE",
     val bannerSize: String = "${BannerRetryPolicy.BANNER_WIDTH}x${BannerRetryPolicy.BANNER_HEIGHT}",
     val lastBannerResult: String = "NONE",
@@ -137,6 +149,7 @@ class UnityAdsManager(private val appContext: Context) {
 
     private val initializing = AtomicBoolean(false)
     private val rewardLoading = AtomicBoolean(false)
+    private val rewardFlowActive = AtomicBoolean(false)
     private val bannerInFlight = AtomicBoolean(false)
     @Volatile
     private var bannerLoaded = false
@@ -221,6 +234,7 @@ class UnityAdsManager(private val appContext: Context) {
             mode = mode,
             testModeExplicit = readiness.unityTestModeExplicit,
             productionReady = readiness.unityProductionReady,
+            initError = null,
             bannerState = "WAITING FOR INIT"
         )
         Log.i(
@@ -500,6 +514,221 @@ class UnityAdsManager(private val appContext: Context) {
         }
     }
 
+    fun recordRewardedEndpointResult(
+        endpointPath: String,
+        httpStatus: Int?,
+        summary: String,
+        errorCode: String? = null
+    ) {
+        val isDuplicate = errorCode == "DUPLICATE_REWARD_CALLBACK" || httpStatus == 409
+        val current = _diagnostics.value
+        _diagnostics.value = current.copy(
+            lastTicketEndpoint = endpointPath,
+            lastTicketHttpStatus = httpStatus,
+            lastTicketResponse = summary,
+            duplicateCallbackRejectedCount = current.duplicateCallbackRejectedCount + if (isDuplicate) 1 else 0
+        )
+        if (httpStatus != null && httpStatus in 200..299) {
+            Log.i(TAG, "Ticket endpoint $endpointPath HTTP $httpStatus -> $summary")
+        } else {
+            Log.w(
+                TAG,
+                "Ticket endpoint $endpointPath HTTP ${httpStatus ?: "NETWORK"} code=${errorCode ?: "UNKNOWN"} summary=$summary dupRejected=$isDuplicate"
+            )
+        }
+    }
+
+    /**
+     * Complete FREE rewarded-ad orchestration that keeps SDK initialization and ad loading
+     * behind a single loading flow:
+     * 1. Guards against repeated taps / concurrent requests.
+     * 2. Initializes Unity Ads SDK if needed and awaits initialization (bounded timeout).
+     * 3. Loads a rewarded advertisement and awaits readiness (bounded timeout).
+     * 4. Shows the advertisement automatically on the Main thread and awaits completion callback.
+     * 5. Records detailed technical diagnostics strictly for developer Logcat + SystemScreen,
+     *    while returning clean, non-technical messages for FREE user UI.
+     */
+    suspend fun watchRewardedAdWhenReady(
+        activity: Activity,
+        enabledByBackend: Boolean
+    ): AdRewardOutcome {
+        if (!rewardFlowActive.compareAndSet(false, true)) {
+            Log.d(TAG, "Rewarded ad request ignored: flow already active.")
+            return AdRewardOutcome.SkippedOrFailed("Advertisement is loading. Please wait.")
+        }
+        try {
+            if (!enabledByBackend) {
+                Log.i(TAG, "Rewarded ad blocked by backend controls.")
+                return AdRewardOutcome.SkippedOrFailed("Rewarded ads are currently unavailable.")
+            }
+            if (!BackendConfig.isUnityGameIdConfigured() || !BackendConfig.isUnityRewardedConfigured()) {
+                _diagnostics.value = _diagnostics.value.copy(
+                    rewardedState = "NOT CONFIGURED",
+                    lastRewardedError = "UNITY_GAME_ID or UNITY_REWARDED_AD_UNIT_ID missing"
+                )
+                Log.w(TAG, "Rewarded ad unavailable: Unity Ads credentials missing.")
+                return AdRewardOutcome.SkippedOrFailed(GENERIC_AD_UNAVAILABLE_MESSAGE)
+            }
+            if (!hasNetworkConnection()) {
+                _diagnostics.value = _diagnostics.value.copy(
+                    rewardedState = "NO NETWORK",
+                    lastRewardedError = "NO_NETWORK"
+                )
+                Log.w(TAG, "Rewarded ad skipped: device offline.")
+                return AdRewardOutcome.SkippedOrFailed(GENERIC_AD_UNAVAILABLE_MESSAGE)
+            }
+
+            if (!UnityAds.isInitialized || !_initialized.value) {
+                withContext(Dispatchers.Main) {
+                    initializeIfConfigured()
+                }
+                val initDone = withTimeoutOrNull(INIT_WAIT_TIMEOUT_MS) {
+                    while (!(_initialized.value && UnityAds.isInitialized)) {
+                        if (!initializing.get() && _diagnostics.value.initError != null) {
+                            return@withTimeoutOrNull false
+                        }
+                        delay(150L)
+                    }
+                    true
+                } ?: false
+
+                if (!initDone || !UnityAds.isInitialized) {
+                    Log.w(
+                        TAG,
+                        "Rewarded flow failed waiting for SDK init: error=${_diagnostics.value.initError ?: "TIMEOUT"}"
+                    )
+                    return AdRewardOutcome.SkippedOrFailed(GENERIC_AD_UNAVAILABLE_MESSAGE)
+                }
+            }
+
+            if (!_rewardLoaded.value) {
+                preloadRewarded()
+                val loadDone = withTimeoutOrNull(LOAD_WAIT_TIMEOUT_MS) {
+                    while (!_rewardLoaded.value) {
+                        if (!rewardLoading.get() && _diagnostics.value.lastRewardedError != null) {
+                            return@withTimeoutOrNull false
+                        }
+                        delay(150L)
+                    }
+                    true
+                } ?: false
+
+                if (!loadDone || !_rewardLoaded.value) {
+                    if (rewardLoading.get()) {
+                        rewardLoading.set(false)
+                        _diagnostics.value = _diagnostics.value.copy(
+                            rewardedState = "LOAD TIMEOUT",
+                            lastRewardedError = "TIMEOUT"
+                        )
+                    }
+                    Log.w(
+                        TAG,
+                        "Rewarded flow failed waiting for ad load: state=${_diagnostics.value.rewardedState} " +
+                            "error=${_diagnostics.value.lastRewardedError ?: "TIMEOUT"}"
+                    )
+                    return AdRewardOutcome.SkippedOrFailed(GENERIC_AD_UNAVAILABLE_MESSAGE)
+                }
+            }
+
+            val unitId = BackendConfig.unityRewardedAdUnitId
+            val attemptToken = UUID.randomUUID().toString()
+            return withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine { continuation ->
+                    _isShowingAd.value = true
+                    _diagnostics.value = _diagnostics.value.copy(rewardedState = "SHOWING")
+
+                    runCatching {
+                        UnityAds.show(
+                            activity,
+                            unitId,
+                            UnityAdsShowOptions(),
+                            object : IUnityAdsShowListener {
+                                override fun onUnityAdsShowFailure(
+                                    placementId: String?,
+                                    error: UnityAds.UnityAdsShowError?,
+                                    message: String?
+                                ) {
+                                    _isShowingAd.value = false
+                                    _rewardLoaded.value = false
+                                    val detail = "${error?.name ?: "UNKNOWN"}: ${message ?: "no detail"}"
+                                    val current = _diagnostics.value
+                                    _diagnostics.value = current.copy(
+                                        rewardedState = "SHOW FAILED",
+                                        lastRewardedError = detail,
+                                        lastRewardedCallback = "SHOW_FAILED",
+                                        rewardedSkippedCount = current.rewardedSkippedCount + 1
+                                    )
+                                    Log.e(TAG, "Unity rewarded ad show failed callback=SHOW_FAILED $detail")
+                                    preloadRewarded()
+                                    if (continuation.isActive) {
+                                        continuation.resume(
+                                            AdRewardOutcome.SkippedOrFailed(GENERIC_AD_UNAVAILABLE_MESSAGE)
+                                        )
+                                    }
+                                }
+
+                                override fun onUnityAdsShowStart(placementId: String?) {
+                                    _isShowingAd.value = true
+                                    Log.i(TAG, "Unity rewarded ad playback started.")
+                                }
+
+                                override fun onUnityAdsShowClick(placementId: String?) {
+                                    Log.d(TAG, "Unity rewarded ad clicked.")
+                                }
+
+                                override fun onUnityAdsShowComplete(
+                                    placementId: String?,
+                                    state: UnityAds.UnityAdsShowCompletionState?
+                                ) {
+                                    _isShowingAd.value = false
+                                    _rewardLoaded.value = false
+                                    val callbackState = state?.name ?: "UNKNOWN"
+                                    val isCompleted = state == UnityAds.UnityAdsShowCompletionState.COMPLETED
+                                    val current = _diagnostics.value
+                                    _diagnostics.value = current.copy(
+                                        rewardedState = if (isCompleted) "COMPLETED" else callbackState,
+                                        lastRewardedCallback = callbackState,
+                                        rewardedCompletedCount = current.rewardedCompletedCount + if (isCompleted) 1 else 0,
+                                        rewardedSkippedCount = current.rewardedSkippedCount + if (isCompleted) 0 else 1
+                                    )
+                                    Log.i(TAG, "Unity rewarded ad callback=$callbackState (mode=${modeLabel()}).")
+                                    preloadRewarded()
+                                    if (continuation.isActive) {
+                                        if (isCompleted) {
+                                            continuation.resume(AdRewardOutcome.VerifiedCompletion(unitId, attemptToken))
+                                        } else {
+                                            continuation.resume(
+                                                AdRewardOutcome.SkippedOrFailed("Advertisement skipped before completion.")
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        )
+                    }.onFailure { t ->
+                        _isShowingAd.value = false
+                        _rewardLoaded.value = false
+                        val detail = "${t.javaClass.simpleName}: ${t.message ?: "error"}"
+                        val current = _diagnostics.value
+                        _diagnostics.value = current.copy(
+                            rewardedState = "SHOW ERROR",
+                            lastRewardedError = detail,
+                            lastRewardedCallback = "SHOW_FAILED",
+                            rewardedSkippedCount = current.rewardedSkippedCount + 1
+                        )
+                        Log.e(TAG, "Unity Ads show threw exception: $detail")
+                        if (continuation.isActive) {
+                            continuation.resume(AdRewardOutcome.SkippedOrFailed(GENERIC_AD_UNAVAILABLE_MESSAGE))
+                        }
+                    }
+                }
+            }
+        } finally {
+            _isShowingAd.value = false
+            rewardFlowActive.set(false)
+        }
+    }
+
     fun showRewardedAd(
         activity: Activity,
         enabledByBackend: Boolean,
@@ -550,9 +779,12 @@ class UnityAdsManager(private val appContext: Context) {
                         _isShowingAd.value = false
                         _rewardLoaded.value = false
                         val detail = "${error?.name ?: "UNKNOWN"}: ${message ?: "no detail"}"
-                        _diagnostics.value = _diagnostics.value.copy(
+                        val current = _diagnostics.value
+                        _diagnostics.value = current.copy(
                             rewardedState = "SHOW FAILED",
-                            lastRewardedError = detail
+                            lastRewardedError = detail,
+                            lastRewardedCallback = "SHOW_FAILED",
+                            rewardedSkippedCount = current.rewardedSkippedCount + 1
                         )
                         Log.e(TAG, "Unity rewarded ad show failed: $detail")
                         preloadRewarded()
@@ -574,9 +806,18 @@ class UnityAdsManager(private val appContext: Context) {
                     ) {
                         _isShowingAd.value = false
                         _rewardLoaded.value = false
-                        Log.i(TAG, "Unity rewarded ad completed with state=${state?.name ?: "UNKNOWN"}.")
+                        val callbackState = state?.name ?: "UNKNOWN"
+                        val isCompleted = state == UnityAds.UnityAdsShowCompletionState.COMPLETED
+                        val current = _diagnostics.value
+                        _diagnostics.value = current.copy(
+                            rewardedState = if (isCompleted) "COMPLETED" else callbackState,
+                            lastRewardedCallback = callbackState,
+                            rewardedCompletedCount = current.rewardedCompletedCount + if (isCompleted) 1 else 0,
+                            rewardedSkippedCount = current.rewardedSkippedCount + if (isCompleted) 0 else 1
+                        )
+                        Log.i(TAG, "Unity rewarded ad completed with state=$callbackState.")
                         preloadRewarded()
-                        if (state == UnityAds.UnityAdsShowCompletionState.COMPLETED) {
+                        if (isCompleted) {
                             onResult(AdRewardOutcome.VerifiedCompletion(unitId, attemptToken))
                         } else {
                             onResult(AdRewardOutcome.SkippedOrFailed("Ad skipped before completion."))
@@ -588,9 +829,12 @@ class UnityAdsManager(private val appContext: Context) {
             _isShowingAd.value = false
             _rewardLoaded.value = false
             val detail = "${t.javaClass.simpleName}: ${t.message ?: "error"}"
-            _diagnostics.value = _diagnostics.value.copy(
+            val current = _diagnostics.value
+            _diagnostics.value = current.copy(
                 rewardedState = "SHOW ERROR",
-                lastRewardedError = detail
+                lastRewardedError = detail,
+                lastRewardedCallback = "SHOW_FAILED",
+                rewardedSkippedCount = current.rewardedSkippedCount + 1
             )
             Log.e(TAG, "Unity Ads show threw exception: $detail")
             onResult(AdRewardOutcome.SkippedOrFailed("Unable to launch Unity rewarded ad."))
@@ -599,6 +843,9 @@ class UnityAdsManager(private val appContext: Context) {
 
     companion object {
         const val TAG = "KangleiSanaUnityAds"
+        const val GENERIC_AD_UNAVAILABLE_MESSAGE = "Advertisement temporarily unavailable. Please try again."
+        private const val INIT_WAIT_TIMEOUT_MS = 15_000L
+        private const val LOAD_WAIT_TIMEOUT_MS = 20_000L
     }
 }
 

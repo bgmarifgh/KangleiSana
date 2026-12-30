@@ -1,10 +1,13 @@
 package com.kanglei.sana
 
+import android.app.Activity
 import android.content.Context
 import android.os.Looper
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.kanglei.sana.ads.AdRewardOutcome
 import com.kanglei.sana.ads.UnityAdsManager
+import com.kanglei.sana.core.config.DeviceIdStore
 import com.kanglei.sana.core.security.EncryptedMediaStorage
 import com.kanglei.sana.core.security.KeystoreCryptoManager
 import com.kanglei.sana.core.security.SavedPlaybackState
@@ -56,6 +59,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
@@ -226,9 +230,46 @@ class MandatoryReauthAndRestoreTest {
         override suspend fun getMyTickets(deviceId: String): com.kanglei.sana.data.remote.TicketsMeResponse =
             com.kanglei.sana.data.remote.TicketsMeResponse()
 
+        var nextEarnHttpErrorCode: Int? = null
+        var nextEarnErrorJson: String = "{\"error\":\"Endpoint not found\",\"code\":\"ENDPOINT_NOT_FOUND\"}"
+        var earnAvailableCount: Int = 0
+
         override suspend fun earnFreeAccessTicket(
             request: com.kanglei.sana.data.remote.EarnTicketRequest
-        ): com.kanglei.sana.data.remote.EarnTicketResponse = throw UnsupportedOperationException()
+        ): com.kanglei.sana.data.remote.EarnTicketResponse {
+            nextEarnHttpErrorCode?.let { code ->
+                nextEarnHttpErrorCode = null
+                throw HttpException(
+                    Response.error<com.kanglei.sana.data.remote.EarnTicketResponse>(
+                        code,
+                        nextEarnErrorJson.toResponseBody("application/json".toMediaType())
+                    )
+                )
+            }
+            earnAvailableCount += 1
+            val summary = com.kanglei.sana.data.remote.TicketSummaryDto(
+                total = earnAvailableCount,
+                available = earnAvailableCount,
+                availableMinutes = earnAvailableCount
+            )
+            return com.kanglei.sana.data.remote.EarnTicketResponse(
+                availableTickets = earnAvailableCount,
+                issuedTicket = com.kanglei.sana.data.remote.IssuedTicketDto(
+                    id = "tix-$earnAvailableCount",
+                    ticketCode = "KS-TEST-000$earnAvailableCount",
+                    ticketCodeMasked = "KS-****-000$earnAvailableCount",
+                    packageId = "PACK_1",
+                    rewardMinutes = 1,
+                    status = "AVAILABLE",
+                    issuedAtEpochMs = System.currentTimeMillis(),
+                    expiresAtEpochMs = System.currentTimeMillis() + 86_400_000L
+                ),
+                summary = summary,
+                tickets = emptyList(),
+                verifiedVia = "CALLBACK_PROOF",
+                serverTimeEpochMs = System.currentTimeMillis()
+            )
+        }
 
         override suspend fun redeemAvailableTickets(
             request: com.kanglei.sana.data.remote.RedeemAvailableTicketsRequest
@@ -548,5 +589,58 @@ class MandatoryReauthAndRestoreTest {
         assertTrue(active?.isOfflineEncrypted == true)
         assertEquals(88_000L, active?.initialPositionMs)
         assertFalse(active?.initialPlayWhenReady ?: true)
+    }
+
+    @Test
+    fun watchFreeAccessAdHidesSdkInitAndHttpErrorsFromFreeUiWhileRecordingDiagnostics() = runBlocking {
+        val deviceIdStore = DeviceIdStore(context)
+        val configuredRepo = KangleiSanaRepository(
+            database = db,
+            sessionStore = sessionStore,
+            encryptedStorage = encryptedStorage,
+            apiService = fakeApi,
+            backendConfiguredOverride = true
+        )
+        val vm = MainViewModel(configuredRepo, adsManager, playbackStore, deviceIdStore = deviceIdStore)
+        awaitUntil { vm.uiState.value.bootChecked }
+
+        // 1. Unconfigured/unavailable Unity ads shows simple non-technical message & restores button
+        val activity = Robolectric.buildActivity(Activity::class.java).create().get()
+        vm.watchFreeAccessAd(activity)
+        awaitUntil { !vm.uiState.value.freeAccessLoading && vm.uiState.value.freeAccessError != null }
+        val adErr = vm.uiState.value.freeAccessError.orEmpty()
+        assertEquals(UnityAdsManager.GENERIC_AD_UNAVAILABLE_MESSAGE, adErr)
+        assertNull(vm.uiState.value.freeAccessDiagnostic)
+        assertFalse(adErr.contains("UNITY", ignoreCase = true))
+        assertFalse(adErr.contains("SDK", ignoreCase = true))
+        assertFalse(adErr.contains("NO_FILL", ignoreCase = true))
+
+        // 2. HTTP 404 from /earn is hidden from FREE UI but recorded in SystemScreen diagnostics
+        fakeApi.nextEarnHttpErrorCode = 404
+        vm.handleFreeAccessAdOutcome(AdRewardOutcome.VerifiedCompletion("Rewarded_Android", "tok-404"))
+        awaitUntil { !vm.uiState.value.freeAccessLoading && vm.uiState.value.freeAccessError != null }
+        val earnErr = vm.uiState.value.freeAccessError.orEmpty()
+        assertFalse(earnErr.contains("404"))
+        assertFalse(earnErr.contains("POST"))
+        assertFalse(earnErr.contains("/v1/"))
+        assertNull(vm.uiState.value.freeAccessDiagnostic)
+        assertEquals("/v1/free-access/tickets/earn", adsManager.diagnostics.value.lastTicketEndpoint)
+        assertEquals(404, adsManager.diagnostics.value.lastTicketHttpStatus)
+        assertEquals("ENDPOINT_NOT_FOUND", adsManager.diagnostics.value.lastTicketResponse)
+
+        // 3. HTTP 409 DUPLICATE_REWARD_CALLBACK increments duplicate rejection counter safely
+        fakeApi.nextEarnHttpErrorCode = 409
+        fakeApi.nextEarnErrorJson = "{\"error\":\"Duplicate callback\",\"code\":\"DUPLICATE_REWARD_CALLBACK\"}"
+        vm.handleFreeAccessAdOutcome(AdRewardOutcome.VerifiedCompletion("Rewarded_Android", "tok-dup"))
+        awaitUntil { !vm.uiState.value.freeAccessLoading && vm.uiState.value.freeAccessError != null }
+        assertEquals(409, adsManager.diagnostics.value.lastTicketHttpStatus)
+        assertEquals(1, adsManager.diagnostics.value.duplicateCallbackRejectedCount)
+
+        // 4. HTTP 200 issues 1 ticket and updates Saved Tickets count
+        vm.handleFreeAccessAdOutcome(AdRewardOutcome.VerifiedCompletion("Rewarded_Android", "tok-ok-1"))
+        awaitUntil { !vm.uiState.value.freeAccessLoading && vm.uiState.value.ticketSummary.available == 1 }
+        assertNull(vm.uiState.value.freeAccessError)
+        assertEquals(200, adsManager.diagnostics.value.lastTicketHttpStatus)
+        assertEquals("1 ticket earned (1 minute). Saved Tickets: 1", vm.uiState.value.freeAccessStatus)
     }
 }
