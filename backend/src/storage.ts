@@ -28,6 +28,7 @@ export interface BucketConfig {
   id: StorageProjectId;
   envPrefix: string;
   bucket: string;
+  region: string;
   endpoint: string;
   accessKeyId: string;
   secretAccessKey: string;
@@ -65,6 +66,44 @@ export interface ArchiveObjectHead {
   contentType: string | null;
   lastModifiedEpochMs: number | null;
   etag: string | null;
+  probeStage?: "head_object" | "range_get_probe";
+  clockSkewMs?: number | null;
+  bucketFallbackUsed?: boolean;
+}
+
+export type StorageDiagnosticStage =
+  | "config"
+  | "head_object"
+  | "range_get_probe"
+  | "presign"
+  | "list_objects";
+
+export interface StorageDiagnosticContext {
+  stage: StorageDiagnosticStage;
+  project: StorageProjectId;
+  httpStatus: number | null;
+  storageErrorCode: string | null;
+  clockSkewMs: number | null;
+  bucketMismatch: boolean;
+}
+
+export class StorageAccessError extends Error {
+  readonly diagnostic: StorageDiagnosticContext;
+  readonly clientStatus: number;
+  readonly errorCode: string;
+
+  constructor(
+    message: string,
+    clientStatus: number,
+    errorCode: string,
+    diagnostic: StorageDiagnosticContext
+  ) {
+    super(message);
+    this.name = "StorageAccessError";
+    this.clientStatus = clientStatus;
+    this.errorCode = errorCode;
+    this.diagnostic = diagnostic;
+  }
 }
 
 export interface StorageService {
@@ -80,6 +119,11 @@ export interface StorageService {
     options?: { prefix?: string; continuationToken?: string; maxKeys?: number }
   ): Promise<ArchiveListResult>;
   headArchiveObject(
+    project: StorageProjectId,
+    bucketName: string,
+    objectKey: string
+  ): Promise<ArchiveObjectHead>;
+  probeArchiveObject?(
     project: StorageProjectId,
     bucketName: string,
     objectKey: string
@@ -116,13 +160,26 @@ export function validateObjectKey(key: string): string {
   return trimmed;
 }
 
+function sanitizeEnvSecret(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? "";
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 /**
  * Validates configured S3 endpoint URLs: requires HTTPS and rejects local/private/metadata IPs.
  */
 export function validateStorageEndpoint(rawEndpoint: string): string {
+  const clean = sanitizeEnvSecret(rawEndpoint);
   let parsed: URL;
   try {
-    parsed = new URL(rawEndpoint);
+    parsed = new URL(clean);
   } catch {
     throw new Error("Configured S3 endpoint is not a valid URL");
   }
@@ -219,71 +276,488 @@ export function inferVideoMimeType(objectKey: string, headerContentType?: string
   return null;
 }
 
+function resolveProjectRegion(prefix: string, endpoint: string, env: NodeJS.ProcessEnv): string {
+  const explicit = sanitizeEnvSecret(env[`${prefix}_REGION`]);
+  if (explicit) return explicit;
+  if (endpoint) {
+    const awsRegionMatch = endpoint.match(/\.s3[.-]([a-z]{2}(?:-[a-z]+)+-\d+)\.amazonaws\.com/i);
+    if (awsRegionMatch?.[1]) {
+      return awsRegionMatch[1].toLowerCase();
+    }
+  }
+  return STORAGE_REGION;
+}
+
 function loadConfig(id: StorageProjectId, prefix: string, env: NodeJS.ProcessEnv): BucketConfig | null {
-  const endpoint = env[`${prefix}_ENDPOINT`]?.trim() ?? "";
-  const accessKeyId = env[`${prefix}_ACCESS_KEY_ID`]?.trim() ?? "";
-  const secretAccessKey = env[`${prefix}_SECRET_ACCESS_KEY`]?.trim() ?? "";
-  const bucket = env[`${prefix}_BUCKET`]?.trim() || DEFAULT_ARCHIVE_BUCKET;
-  if (!endpoint || !accessKeyId || !secretAccessKey) return null;
+  const endpointRaw = sanitizeEnvSecret(env[`${prefix}_ENDPOINT`]);
+  const accessKeyId = sanitizeEnvSecret(env[`${prefix}_ACCESS_KEY_ID`]);
+  const secretAccessKey = sanitizeEnvSecret(env[`${prefix}_SECRET_ACCESS_KEY`]);
+  const bucket = sanitizeEnvSecret(env[`${prefix}_BUCKET`]) || DEFAULT_ARCHIVE_BUCKET;
+  if (!endpointRaw || !accessKeyId || !secretAccessKey) return null;
+  const endpoint = validateStorageEndpoint(endpointRaw);
   return {
     id,
     envPrefix: prefix,
     bucket,
-    endpoint: validateStorageEndpoint(endpoint),
+    region: resolveProjectRegion(prefix, endpoint, env),
+    endpoint,
     accessKeyId,
     secretAccessKey,
   };
 }
 
+interface ParsedS3Error {
+  httpStatus: number | null;
+  storageErrorCode: string | null;
+  serverDateMs: number | null;
+  message: string;
+}
+
+function parseS3Error(err: unknown): ParsedS3Error {
+  if (!err || typeof err !== "object") {
+    return { httpStatus: null, storageErrorCode: null, serverDateMs: null, message: "Unknown storage error" };
+  }
+  const obj = err as {
+    name?: unknown;
+    Code?: unknown;
+    code?: unknown;
+    message?: unknown;
+    ServerTime?: unknown;
+    $metadata?: { httpStatusCode?: number; httpHeaders?: Record<string, string> };
+    $response?: { headers?: Record<string, string> };
+  };
+  const httpStatus =
+    typeof obj.$metadata?.httpStatusCode === "number" ? obj.$metadata.httpStatusCode : null;
+  const rawCode =
+    typeof obj.Code === "string" && obj.Code.trim()
+      ? obj.Code.trim()
+      : typeof obj.code === "string" && obj.code.trim()
+        ? obj.code.trim()
+        : typeof obj.name === "string" && obj.name.trim() && obj.name !== "Error"
+          ? obj.name.trim()
+          : null;
+
+  const headers = obj.$metadata?.httpHeaders ?? obj.$response?.headers ?? {};
+  let serverDateMs: number | null = null;
+  const headerDate = headers.date ?? headers.Date;
+  if (typeof headerDate === "string" && headerDate.trim()) {
+    const parsed = Date.parse(headerDate);
+    if (Number.isFinite(parsed)) serverDateMs = parsed;
+  } else if (typeof obj.ServerTime === "string" && obj.ServerTime.trim()) {
+    const parsed = Date.parse(obj.ServerTime);
+    if (Number.isFinite(parsed)) serverDateMs = parsed;
+  }
+
+  return {
+    httpStatus,
+    storageErrorCode: rawCode,
+    serverDateMs,
+    message: typeof obj.message === "string" && obj.message.trim() ? obj.message.trim() : "Storage error",
+  };
+}
+
+function parseTotalBytesFromContentRange(contentRange: string | undefined, contentLength: number | undefined): number {
+  if (contentRange) {
+    const slash = contentRange.lastIndexOf("/");
+    if (slash >= 0) {
+      const total = Number(contentRange.slice(slash + 1).trim());
+      if (Number.isFinite(total) && total > 0) return total;
+    }
+  }
+  return Number(contentLength ?? 0);
+}
+
+async function closeBodyStream(body: unknown): Promise<void> {
+  if (!body || typeof body !== "object") return;
+  const streamLike = body as { destroy?: () => void; cancel?: () => Promise<void> };
+  try {
+    if (typeof streamLike.destroy === "function") {
+      streamLike.destroy();
+    } else if (typeof streamLike.cancel === "function") {
+      await streamLike.cancel();
+    }
+  } catch {
+    // Ignore stream close errors after reading headers
+  }
+}
+
+function toStorageAccessError(
+  stage: StorageDiagnosticStage,
+  project: StorageProjectId,
+  parsed: ParsedS3Error,
+  bucketMismatch: boolean,
+  clockSkewMs: number | null
+): StorageAccessError {
+  const codeLower = (parsed.storageErrorCode ?? "").toLowerCase();
+  const status = parsed.httpStatus;
+
+  if (status === 404 || codeLower === "nosuchkey" || codeLower === "notfound") {
+    return new StorageAccessError(
+      `Archive object was not found in ${project}.`,
+      404,
+      "ARCHIVE_OBJECT_NOT_FOUND",
+      {
+        stage,
+        project,
+        httpStatus: status ?? 404,
+        storageErrorCode: parsed.storageErrorCode ?? "NoSuchKey",
+        clockSkewMs,
+        bucketMismatch,
+      }
+    );
+  }
+  if (codeLower === "nosuchbucket") {
+    return new StorageAccessError(
+      `Storage bucket for ${project} was not found.`,
+      502,
+      "STORAGE_BUCKET_NOT_FOUND",
+      {
+        stage,
+        project,
+        httpStatus: status ?? 404,
+        storageErrorCode: parsed.storageErrorCode ?? "NoSuchBucket",
+        clockSkewMs,
+        bucketMismatch,
+      }
+    );
+  }
+  if (codeLower === "requesttimetooskewed") {
+    return new StorageAccessError(
+      `Storage clock skew rejected playback signing for ${project}.`,
+      502,
+      "STORAGE_CLOCK_SKEW",
+      {
+        stage,
+        project,
+        httpStatus: status ?? 403,
+        storageErrorCode: parsed.storageErrorCode ?? "RequestTimeTooSkewed",
+        clockSkewMs,
+        bucketMismatch,
+      }
+    );
+  }
+  if (codeLower === "signaturedoesnotmatch") {
+    return new StorageAccessError(
+      `Storage request signature rejected for ${project}. Verify secret key, region, and endpoint.`,
+      502,
+      "STORAGE_SIGNATURE_MISMATCH",
+      {
+        stage,
+        project,
+        httpStatus: status ?? 403,
+        storageErrorCode: parsed.storageErrorCode ?? "SignatureDoesNotMatch",
+        clockSkewMs,
+        bucketMismatch,
+      }
+    );
+  }
+  if (codeLower === "invalidaccesskeyid" || codeLower === "expiredtoken" || status === 401) {
+    return new StorageAccessError(
+      `Storage access credentials rejected for ${project}.`,
+      502,
+      "STORAGE_CREDENTIALS_INVALID",
+      {
+        stage,
+        project,
+        httpStatus: status ?? 401,
+        storageErrorCode: parsed.storageErrorCode ?? "InvalidAccessKeyId",
+        clockSkewMs,
+        bucketMismatch,
+      }
+    );
+  }
+  if (status === 403 || codeLower === "accessdenied" || codeLower === "forbidden") {
+    return new StorageAccessError(
+      `Storage access denied for ${project} (HTTP 403).`,
+      502,
+      "STORAGE_ACCESS_DENIED",
+      {
+        stage,
+        project,
+        httpStatus: 403,
+        storageErrorCode: parsed.storageErrorCode ?? "AccessDenied",
+        clockSkewMs,
+        bucketMismatch,
+      }
+    );
+  }
+  return new StorageAccessError(
+    `Storage backend unavailable for ${project}.`,
+    502,
+    "STORAGE_UPSTREAM_ERROR",
+    {
+      stage,
+      project,
+      httpStatus: status,
+      storageErrorCode: parsed.storageErrorCode,
+      clockSkewMs,
+      bucketMismatch,
+    }
+  );
+}
+
 /**
  * Strictly READ-ONLY S3 storage router for bgmCloud-01 through bgmCloud-05.
- * Uses AWS Signature V4, region ap-southeast-1, and path-style addressing.
+ * Uses AWS Signature V4, path-style addressing, and WHEN_REQUIRED checksum policy
+ * so S3-compatible providers never reject presigned GET URLs with x-amz-checksum-mode=ENABLED.
  * Only imports GetObjectCommand, HeadObjectCommand, and ListObjectsV2Command.
- * Upload, overwrite, copy, and delete commands are architecturally absent.
  */
 export function createS3StorageService(
   env: NodeJS.ProcessEnv = process.env,
   clientFactory?: (cfg: BucketConfig) => S3Client
 ): StorageService {
-  const clients = new Map<StorageProjectId, { client: S3Client; bucket: string }>();
+  const clients = new Map<
+    StorageProjectId,
+    { client: S3Client; cfg: BucketConfig; bucket: string; clockOffsetMs: number }
+  >();
 
-  function getClient(project: StorageProjectId): { client: S3Client; bucket: string } {
+  function buildClient(cfg: BucketConfig, systemClockOffset: number): S3Client {
+    if (clientFactory) return clientFactory(cfg);
+    return new S3Client({
+      region: cfg.region,
+      endpoint: cfg.endpoint,
+      forcePathStyle: true,
+      requestChecksumCalculation: "WHEN_REQUIRED",
+      responseChecksumValidation: "WHEN_REQUIRED",
+      systemClockOffset,
+      credentials: {
+        accessKeyId: cfg.accessKeyId,
+        secretAccessKey: cfg.secretAccessKey,
+      },
+    });
+  }
+
+  function getClient(project: StorageProjectId) {
     const existing = clients.get(project);
     if (existing) return existing;
 
     const meta = PROJECTS.find((p) => p.id === project);
-    if (!meta) throw new Error(`Unknown storage project: ${project}`);
-    const cfg = loadConfig(meta.id, meta.envPrefix, env);
+    if (!meta) {
+      throw new StorageAccessError(`Unknown storage project: ${project}`, 500, "INVALID_STORAGE_PROJECT", {
+        stage: "config",
+        project,
+        httpStatus: null,
+        storageErrorCode: "UnknownProject",
+        clockSkewMs: null,
+        bucketMismatch: false,
+      });
+    }
+    let cfg: BucketConfig | null = null;
+    try {
+      cfg = loadConfig(meta.id, meta.envPrefix, env);
+    } catch (err) {
+      throw new StorageAccessError(
+        err instanceof Error ? err.message : `Invalid storage endpoint configuration for ${project}.`,
+        503,
+        "STORAGE_CONFIG_INVALID",
+        {
+          stage: "config",
+          project,
+          httpStatus: null,
+          storageErrorCode: "InvalidEndpoint",
+          clockSkewMs: null,
+          bucketMismatch: false,
+        }
+      );
+    }
     if (!cfg) {
-      throw new Error(`Storage project ${project} is missing S3 credentials in server environment.`);
+      throw new StorageAccessError(
+        `Storage project ${project} is missing S3 credentials in server environment.`,
+        503,
+        "STORAGE_CONFIG_MISSING",
+        {
+          stage: "config",
+          project,
+          httpStatus: null,
+          storageErrorCode: "MissingCredentials",
+          clockSkewMs: null,
+          bucketMismatch: false,
+        }
+      );
     }
 
-    const client = clientFactory
-      ? clientFactory(cfg)
-      : new S3Client({
-          region: STORAGE_REGION,
-          endpoint: cfg.endpoint,
-          forcePathStyle: true,
-          credentials: {
-            accessKeyId: cfg.accessKeyId,
-            secretAccessKey: cfg.secretAccessKey,
-          },
-        });
-
-    const entry = { client, bucket: cfg.bucket };
+    const entry = {
+      client: buildClient(cfg, 0),
+      cfg,
+      bucket: cfg.bucket,
+      clockOffsetMs: 0,
+    };
     clients.set(project, entry);
     return entry;
+  }
+
+  function getEffectiveClockOffsetMs(entry: { client: S3Client; clockOffsetMs: number }): number {
+    const sdkOffset = Number(
+      (entry.client.config as { systemClockOffset?: unknown } | undefined)?.systemClockOffset ?? 0
+    );
+    if (Number.isFinite(sdkOffset) && Math.abs(sdkOffset) > 30_000) {
+      entry.clockOffsetMs = sdkOffset;
+      return sdkOffset;
+    }
+    return entry.clockOffsetMs;
+  }
+
+  function applyClockOffsetIfSkewed(
+    project: StorageProjectId,
+    parsed: ParsedS3Error
+  ): { adjusted: boolean; skewMs: number | null } {
+    if (parsed.serverDateMs === null) {
+      return { adjusted: false, skewMs: null };
+    }
+    const skewMs = parsed.serverDateMs - Date.now();
+    if (Math.abs(skewMs) <= 30_000) {
+      return { adjusted: false, skewMs };
+    }
+    const entry = clients.get(project);
+    if (!entry) return { adjusted: false, skewMs };
+    if (Math.abs(getEffectiveClockOffsetMs(entry) - skewMs) <= 15_000) {
+      return { adjusted: false, skewMs };
+    }
+    entry.clockOffsetMs = skewMs;
+    entry.client = buildClient(entry.cfg, skewMs);
+    return { adjusted: true, skewMs };
+  }
+
+  async function probeSingleBucket(
+    project: StorageProjectId,
+    targetBucket: string,
+    safeKey: string,
+    bucketMismatch: boolean
+  ): Promise<ArchiveObjectHead> {
+    const entry = getClient(project);
+    let headErr: ParsedS3Error | null = null;
+    try {
+      const headRes = await entry.client.send(
+        new HeadObjectCommand({
+          Bucket: targetBucket,
+          Key: safeKey,
+        })
+      );
+      const effectiveSkew = getEffectiveClockOffsetMs(entry);
+      return {
+        project,
+        bucket: targetBucket,
+        key: safeKey,
+        sizeBytes: Number(headRes.ContentLength ?? 0),
+        contentType: headRes.ContentType ?? null,
+        lastModifiedEpochMs: headRes.LastModified ? headRes.LastModified.getTime() : null,
+        etag: headRes.ETag ?? null,
+        probeStage: "head_object",
+        clockSkewMs: effectiveSkew || null,
+        bucketFallbackUsed: bucketMismatch,
+      };
+    } catch (err) {
+      headErr = parseS3Error(err);
+      const { adjusted } = applyClockOffsetIfSkewed(project, headErr);
+      if (adjusted) {
+        try {
+          const retryEntry = getClient(project);
+          const retryHead = await retryEntry.client.send(
+            new HeadObjectCommand({ Bucket: targetBucket, Key: safeKey })
+          );
+          return {
+            project,
+            bucket: targetBucket,
+            key: safeKey,
+            sizeBytes: Number(retryHead.ContentLength ?? 0),
+            contentType: retryHead.ContentType ?? null,
+            lastModifiedEpochMs: retryHead.LastModified ? retryHead.LastModified.getTime() : null,
+            etag: retryHead.ETag ?? null,
+            probeStage: "head_object",
+            clockSkewMs: getEffectiveClockOffsetMs(retryEntry) || null,
+            bucketFallbackUsed: bucketMismatch,
+          };
+        } catch (retryErr) {
+          headErr = parseS3Error(retryErr);
+        }
+      }
+      // If HEAD explicitly returned 404 NotFound/NoSuchKey, verify with Range GET only if 403/405/501/skew;
+      // otherwise throw 404 immediately.
+      if (headErr.httpStatus === 404) {
+        throw toStorageAccessError(
+          "head_object",
+          project,
+          headErr,
+          bucketMismatch,
+          getEffectiveClockOffsetMs(entry) || null
+        );
+      }
+    }
+
+    // Fall back to read-only 1-byte Range GET: validates real GetObject GET access + returns detailed XML S3 errors
+    try {
+      const getRes = await getClient(project).client.send(
+        new GetObjectCommand({
+          Bucket: targetBucket,
+          Key: safeKey,
+          Range: "bytes=0-0",
+        })
+      );
+      await closeBodyStream(getRes.Body);
+      return {
+        project,
+        bucket: targetBucket,
+        key: safeKey,
+        sizeBytes: parseTotalBytesFromContentRange(getRes.ContentRange, getRes.ContentLength),
+        contentType: getRes.ContentType ?? null,
+        lastModifiedEpochMs: getRes.LastModified ? getRes.LastModified.getTime() : null,
+        etag: getRes.ETag ?? null,
+        probeStage: "range_get_probe",
+        clockSkewMs: getEffectiveClockOffsetMs(getClient(project)) || null,
+        bucketFallbackUsed: bucketMismatch,
+      };
+    } catch (rangeErr) {
+      let parsed = parseS3Error(rangeErr);
+      const { adjusted, skewMs } = applyClockOffsetIfSkewed(project, parsed);
+      if (adjusted) {
+        try {
+          const retryGet = await getClient(project).client.send(
+            new GetObjectCommand({
+              Bucket: targetBucket,
+              Key: safeKey,
+              Range: "bytes=0-0",
+            })
+          );
+          await closeBodyStream(retryGet.Body);
+          return {
+            project,
+            bucket: targetBucket,
+            key: safeKey,
+            sizeBytes: parseTotalBytesFromContentRange(retryGet.ContentRange, retryGet.ContentLength),
+            contentType: retryGet.ContentType ?? null,
+            lastModifiedEpochMs: retryGet.LastModified ? retryGet.LastModified.getTime() : null,
+            etag: retryGet.ETag ?? null,
+            probeStage: "range_get_probe",
+            clockSkewMs: skewMs,
+            bucketFallbackUsed: bucketMismatch,
+          };
+        } catch (retryRangeErr) {
+          parsed = parseS3Error(retryRangeErr);
+        }
+      }
+      throw toStorageAccessError(
+        "range_get_probe",
+        project,
+        parsed,
+        bucketMismatch,
+        skewMs ?? (getClient(project).clockOffsetMs || null)
+      );
+    }
   }
 
   return {
     getStorageStatus(): StorageProjectStatus[] {
       return PROJECTS.map(({ id, envPrefix }) => {
         let configured = false;
-        let bucket = env[`${envPrefix}_BUCKET`]?.trim() || DEFAULT_ARCHIVE_BUCKET;
+        let bucket = sanitizeEnvSecret(env[`${envPrefix}_BUCKET`]) || DEFAULT_ARCHIVE_BUCKET;
+        let region = resolveProjectRegion(envPrefix, sanitizeEnvSecret(env[`${envPrefix}_ENDPOINT`]), env);
         try {
           const cfg = loadConfig(id, envPrefix, env);
           configured = cfg !== null;
-          if (cfg) bucket = cfg.bucket;
+          if (cfg) {
+            bucket = cfg.bucket;
+            region = cfg.region;
+          }
         } catch {
           configured = false;
         }
@@ -291,7 +765,7 @@ export function createS3StorageService(
           project: id,
           configured,
           bucket,
-          region: STORAGE_REGION,
+          region,
           forcePathStyle: true,
           accessMode: "READ_ONLY",
         };
@@ -306,31 +780,43 @@ export function createS3StorageService(
     ): Promise<string> {
       const safeKey = validateObjectKey(objectKey);
       const ttl = clampPresignTtl(expiresInSeconds);
-      const { client, bucket } = getClient(project);
-      const cmd = new GetObjectCommand({
-        Bucket: bucketName.trim() || bucket,
-        Key: safeKey,
-      });
-      return getSignedUrl(client, cmd, { expiresIn: ttl });
+      const entry = getClient(project);
+      const targetBucket = bucketName.trim() || entry.bucket;
+      try {
+        const cmd = new GetObjectCommand({
+          Bucket: targetBucket,
+          Key: safeKey,
+        });
+        const effectiveOffset = getEffectiveClockOffsetMs(entry);
+        const signingDate = effectiveOffset !== 0 ? new Date(Date.now() + effectiveOffset) : undefined;
+        return await getSignedUrl(entry.client, cmd, {
+          expiresIn: ttl,
+          signingDate,
+        });
+      } catch (err) {
+        if (err instanceof StorageAccessError) throw err;
+        const parsed = parseS3Error(err);
+        throw toStorageAccessError("presign", project, parsed, false, entry.clockOffsetMs || null);
+      }
     },
 
     async listArchiveObjects(
       project: StorageProjectId,
       options: { prefix?: string; continuationToken?: string; maxKeys?: number } = {}
     ): Promise<ArchiveListResult> {
-      const { client, bucket } = getClient(project);
+      const entry = getClient(project);
       const maxKeys = Math.min(200, Math.max(1, Math.floor(options.maxKeys ?? 50)));
       const prefix = options.prefix ? validateObjectKey(options.prefix) : undefined;
       const cmd = new ListObjectsV2Command({
-        Bucket: bucket,
+        Bucket: entry.bucket,
         Prefix: prefix,
         ContinuationToken: options.continuationToken || undefined,
         MaxKeys: maxKeys,
       });
-      const response = await client.send(cmd);
+      const response = await entry.client.send(cmd);
       return {
         project,
-        bucket,
+        bucket: entry.bucket,
         objects: (response.Contents ?? [])
           .filter((item): item is typeof item & { Key: string } => Boolean(item.Key))
           .map((item) => ({
@@ -350,9 +836,9 @@ export function createS3StorageService(
       objectKey: string
     ): Promise<ArchiveObjectHead> {
       const safeKey = validateObjectKey(objectKey);
-      const { client, bucket } = getClient(project);
-      const targetBucket = bucketName.trim() || bucket;
-      const response = await client.send(
+      const entry = getClient(project);
+      const targetBucket = bucketName.trim() || entry.bucket;
+      const response = await entry.client.send(
         new HeadObjectCommand({
           Bucket: targetBucket,
           Key: safeKey,
@@ -368,5 +854,35 @@ export function createS3StorageService(
         etag: response.ETag ?? null,
       };
     },
+
+    async probeArchiveObject(
+      project: StorageProjectId,
+      bucketName: string,
+      objectKey: string
+    ): Promise<ArchiveObjectHead> {
+      const safeKey = validateObjectKey(objectKey);
+      const entry = getClient(project);
+      const dbBucket = bucketName.trim();
+      const primaryBucket = dbBucket || entry.bucket;
+      try {
+        return await probeSingleBucket(project, primaryBucket, safeKey, false);
+      } catch (err) {
+        // If database row bucket_name differs from configured BGMCLOUD_0X_BUCKET and the bucket lookup/auth failed,
+        // retry read-only probe against configured env bucket for the same project.
+        if (
+          err instanceof StorageAccessError &&
+          dbBucket &&
+          entry.bucket &&
+          dbBucket !== entry.bucket &&
+          (err.errorCode === "STORAGE_BUCKET_NOT_FOUND" ||
+            err.errorCode === "STORAGE_ACCESS_DENIED" ||
+            err.errorCode === "ARCHIVE_OBJECT_NOT_FOUND")
+        ) {
+          return await probeSingleBucket(project, entry.bucket, safeKey, true);
+        }
+        throw err;
+      }
+    },
   };
 }
+

@@ -14,6 +14,7 @@ import {
   inferMediaMimeType,
   inferVideoMimeType,
   STORAGE_REGION,
+  StorageAccessError,
   StorageProjectId,
   StorageService,
   validateObjectKey,
@@ -1694,5 +1695,464 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     const earnJson = (await earnAfterS2s.json()) as { availableTickets: number; verifiedVia: string };
     assert.equal(earnJson.availableTickets, 1);
     assert.equal(earnJson.verifiedVia, "S2S_HMAC");
+  });
+
+  it("signs clean SigV4 GET URLs for all 5 bgmCloud projects without checksum mode, passes HTTP 200 & Range 206, and refreshes expired URLs", async () => {
+    const projectSecrets: Record<StorageProjectId, { key: string; secret: string; bucket: string; region: string }> = {
+      "bgmCloud-01": { key: "AKIA01TESTKEY", secret: "Secret01SuperPrivateKeyValue!", bucket: "telegram-archive", region: "ap-southeast-1" },
+      "bgmCloud-02": { key: "AKIA02TESTKEY", secret: "Secret02SuperPrivateKeyValue!", bucket: "archive-02", region: "ap-southeast-1" },
+      "bgmCloud-03": { key: "AKIA03TESTKEY", secret: "Secret03SuperPrivateKeyValue!", bucket: "telegram-archive", region: "us-east-1" },
+      "bgmCloud-04": { key: "AKIA04TESTKEY", secret: "Secret04SuperPrivateKeyValue!", bucket: "telegram-archive", region: "ap-southeast-1" },
+      "bgmCloud-05": { key: "AKIA05TESTKEY", secret: "Secret05SuperPrivateKeyValue!", bucket: "archive-05", region: "ap-southeast-1" },
+    };
+
+    const env: NodeJS.ProcessEnv = {
+      // Include accidental quotes & trailing slash on endpoint to verify sanitization
+      BGMCLOUD_01_ENDPOINT: ' "https://s3-01.kangleisana.test/" ',
+      BGMCLOUD_01_ACCESS_KEY_ID: `"${projectSecrets["bgmCloud-01"].key}"`,
+      BGMCLOUD_01_SECRET_ACCESS_KEY: ` '${projectSecrets["bgmCloud-01"].secret}' `,
+      BGMCLOUD_01_BUCKET: projectSecrets["bgmCloud-01"].bucket,
+
+      BGMCLOUD_02_ENDPOINT: "https://s3-02.kangleisana.test",
+      BGMCLOUD_02_ACCESS_KEY_ID: projectSecrets["bgmCloud-02"].key,
+      BGMCLOUD_02_SECRET_ACCESS_KEY: projectSecrets["bgmCloud-02"].secret,
+      BGMCLOUD_02_BUCKET: projectSecrets["bgmCloud-02"].bucket,
+
+      BGMCLOUD_03_ENDPOINT: "https://s3-03.kangleisana.test",
+      BGMCLOUD_03_ACCESS_KEY_ID: projectSecrets["bgmCloud-03"].key,
+      BGMCLOUD_03_SECRET_ACCESS_KEY: projectSecrets["bgmCloud-03"].secret,
+      BGMCLOUD_03_BUCKET: projectSecrets["bgmCloud-03"].bucket,
+      BGMCLOUD_03_REGION: projectSecrets["bgmCloud-03"].region,
+
+      BGMCLOUD_04_ENDPOINT: "https://s3-04.kangleisana.test",
+      BGMCLOUD_04_ACCESS_KEY_ID: projectSecrets["bgmCloud-04"].key,
+      BGMCLOUD_04_SECRET_ACCESS_KEY: projectSecrets["bgmCloud-04"].secret,
+      BGMCLOUD_04_BUCKET: projectSecrets["bgmCloud-04"].bucket,
+
+      BGMCLOUD_05_ENDPOINT: "https://s3-05.kangleisana.test",
+      BGMCLOUD_05_ACCESS_KEY_ID: projectSecrets["bgmCloud-05"].key,
+      BGMCLOUD_05_SECRET_ACCESS_KEY: projectSecrets["bgmCloud-05"].secret,
+      BGMCLOUD_05_BUCKET: projectSecrets["bgmCloud-05"].bucket,
+    };
+
+    const storage = createS3StorageService(env);
+    const statuses = storage.getStorageStatus();
+    assert.equal(statuses.length, 5);
+    assert.ok(statuses.every((s) => s.configured && s.forcePathStyle && s.accessMode === "READ_ONLY"));
+    assert.equal(statuses.find((s) => s.project === "bgmCloud-03")?.region, "us-east-1");
+
+    // Local strict SigV4 S3-compatible server that rejects x-amz-checksum-mode & serves 200 / Range 206
+    const payloadBytes = Buffer.from("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_KANGLEISANA_MP4_STREAM");
+    const encodeRfc3986 = (str: string) =>
+      encodeURIComponent(str).replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+
+    function verifySigV4Url(
+      targetUrl: URL,
+      method: string,
+      hostHeader: string,
+      secretAccessKey: string,
+      expectedAccessKey: string,
+      expectedRegion: string
+    ): { ok: boolean; reason?: string } {
+      const params = targetUrl.searchParams;
+      if (params.has("x-amz-checksum-mode")) {
+        return { ok: false, reason: "Unsupported x-amz-checksum-mode query param" };
+      }
+      if (params.get("X-Amz-Algorithm") !== "AWS4-HMAC-SHA256") {
+        return { ok: false, reason: "Invalid algorithm" };
+      }
+      const credParts = (params.get("X-Amz-Credential") ?? "").split("/");
+      if (credParts[0] !== expectedAccessKey || credParts[2] !== expectedRegion || credParts[3] !== "s3" || credParts[4] !== "aws4_request") {
+        return { ok: false, reason: "Credential scope mismatch" };
+      }
+      const amzDate = params.get("X-Amz-Date") ?? "";
+      const expiresSec = Number(params.get("X-Amz-Expires") ?? "0");
+      const m = amzDate.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/);
+      if (!m) return { ok: false, reason: "Malformed X-Amz-Date" };
+      const signedAtMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+      if (Date.now() > signedAtMs + expiresSec * 1000) {
+        return { ok: false, reason: "Presigned URL expired" };
+      }
+
+      const providedSig = params.get("X-Amz-Signature") ?? "";
+      const canonicalQuery = [...params.entries()]
+        .filter(([k]) => k !== "X-Amz-Signature")
+        .map(([k, v]) => [encodeRfc3986(k), encodeRfc3986(v)] as const)
+        .sort(([a1, b1], [a2, b2]) => (a1 === a2 ? (b1 < b2 ? -1 : b1 > b2 ? 1 : 0) : a1 < a2 ? -1 : 1))
+        .map(([k, v]) => `${k}=${v}`)
+        .join("&");
+
+      const signedHeaders = (params.get("X-Amz-SignedHeaders") ?? "").split(";").map((h) => h.trim().toLowerCase());
+      if (signedHeaders.length !== 1 || signedHeaders[0] !== "host") {
+        return { ok: false, reason: `Unexpected signed headers: ${signedHeaders.join(",")}` };
+      }
+
+      const canonicalRequest = [
+        method,
+        targetUrl.pathname,
+        canonicalQuery,
+        `host:${hostHeader}\n`,
+        "host",
+        params.get("X-Amz-Content-Sha256") ?? "UNSIGNED-PAYLOAD",
+      ].join("\n");
+
+      const scope = `${credParts[1]}/${expectedRegion}/s3/aws4_request`;
+      const stringToSign = [
+        "AWS4-HMAC-SHA256",
+        amzDate,
+        scope,
+        crypto.createHash("sha256").update(canonicalRequest, "utf8").digest("hex"),
+      ].join("\n");
+
+      const hmac = (key: Buffer | string, data: string) => crypto.createHmac("sha256", key).update(data, "utf8").digest();
+      const kDate = hmac(`AWS4${secretAccessKey}`, credParts[1]);
+      const kRegion = hmac(kDate, expectedRegion);
+      const kService = hmac(kRegion, "s3");
+      const kSigning = hmac(kService, "aws4_request");
+      const expectedSig = crypto.createHmac("sha256", kSigning).update(stringToSign, "utf8").digest("hex");
+
+      return providedSig === expectedSig ? { ok: true } : { ok: false, reason: "SignatureDoesNotMatch" };
+    }
+
+    const s3TestServer = http.createServer((req, res) => {
+      if (req.headers.authorization) {
+        res.statusCode = 403;
+        res.end("API Authorization header must not be sent to S3");
+        return;
+      }
+      const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host}`);
+      const routedProject = (req.headers["x-test-project"] as StorageProjectId) ?? "bgmCloud-01";
+      const expectedHost = req.headers["x-signed-host"] as string;
+      const cfg = projectSecrets[routedProject];
+
+      const check = verifySigV4Url(
+        reqUrl,
+        req.method ?? "GET",
+        expectedHost,
+        cfg.secret,
+        cfg.key,
+        cfg.region
+      );
+      if (!check.ok) {
+        res.statusCode = 403;
+        res.end(`<Error><Code>AccessDenied</Code><Message>${check.reason}</Message></Error>`);
+        return;
+      }
+
+      const rangeHeader = req.headers.range;
+      res.setHeader("Accept-Ranges", "bytes");
+      res.setHeader("Content-Type", "video/mp4");
+      if (typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
+        const [startRaw, endRaw] = rangeHeader.slice(6).split("-");
+        const start = Number(startRaw || 0);
+        const end = endRaw ? Math.min(payloadBytes.length - 1, Number(endRaw)) : payloadBytes.length - 1;
+        const slice = payloadBytes.subarray(start, end + 1);
+        res.statusCode = 206;
+        res.setHeader("Content-Range", `bytes ${start}-${end}/${payloadBytes.length}`);
+        res.setHeader("Content-Length", String(slice.length));
+        res.end(slice);
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader("Content-Length", String(payloadBytes.length));
+      res.end(payloadBytes);
+    });
+
+    await new Promise<void>((resolve) => s3TestServer.listen(0, "127.0.0.1", resolve));
+    const s3Addr = s3TestServer.address();
+    assert(s3Addr && typeof s3Addr === "object");
+
+    try {
+      for (const project of Object.keys(projectSecrets) as StorageProjectId[]) {
+        const cfg = projectSecrets[project];
+        const signed = await storage.createReadOnlySignedGetUrl(
+          project,
+          cfg.bucket,
+          "archive/folder/clip 01 (final).mp4",
+          600
+        );
+        const parsed = new URL(signed);
+        assert.equal(parsed.protocol, "https:");
+        assert.equal(parsed.searchParams.get("x-amz-checksum-mode"), null);
+        assert.equal(parsed.searchParams.get("X-Amz-SignedHeaders"), "host");
+        assert.equal(parsed.pathname, `/${cfg.bucket}/archive/folder/clip%2001%20%28final%29.mp4`);
+
+        // Full HTTP 200 GET against local SigV4 verifier
+        const fullRes: globalThis.Response = await fetch(`http://127.0.0.1:${s3Addr.port}${parsed.pathname}${parsed.search}`, {
+          headers: {
+            "x-test-project": project,
+            "x-signed-host": parsed.host,
+          },
+        });
+        assert.equal(fullRes.status, 200, `${project} full GET should return 200`);
+        assert.deepEqual(Buffer.from(await fullRes.arrayBuffer()), payloadBytes);
+
+        // Partial Range 206 GET against local SigV4 verifier
+        const rangeRes: globalThis.Response = await fetch(`http://127.0.0.1:${s3Addr.port}${parsed.pathname}${parsed.search}`, {
+          headers: {
+            "x-test-project": project,
+            "x-signed-host": parsed.host,
+            Range: "bytes=0-15",
+          },
+        });
+        assert.equal(rangeRes.status, 206, `${project} range GET should return 206`);
+        assert.equal(rangeRes.headers.get("content-range"), `bytes 0-15/${payloadBytes.length}`);
+        assert.deepEqual(Buffer.from(await rangeRes.arrayBuffer()), payloadBytes.subarray(0, 16));
+      }
+
+      // Simulate expired presigned URL -> rejected with 403, then fresh presigned URL succeeds with 206
+      const signedInitial = await storage.createReadOnlySignedGetUrl(
+        "bgmCloud-01",
+        "telegram-archive",
+        "archive/123456789",
+        600
+      );
+      const staleUrl = new URL(signedInitial);
+      staleUrl.searchParams.set("X-Amz-Date", "20200101T000000Z");
+      const expiredRes = await fetch(`http://127.0.0.1:${s3Addr.port}${staleUrl.pathname}${staleUrl.search}`, {
+        headers: {
+          "x-test-project": "bgmCloud-01",
+          "x-signed-host": staleUrl.host,
+        },
+      });
+      assert.equal(expiredRes.status, 403);
+
+      const refreshedSigned = await storage.createReadOnlySignedGetUrl(
+        "bgmCloud-01",
+        "telegram-archive",
+        "archive/123456789",
+        600
+      );
+      const refreshedUrl = new URL(refreshedSigned);
+      const refreshedRes = await fetch(
+        `http://127.0.0.1:${s3Addr.port}${refreshedUrl.pathname}${refreshedUrl.search}`,
+        {
+          headers: {
+            "x-test-project": "bgmCloud-01",
+            "x-signed-host": refreshedUrl.host,
+            Range: "bytes=0-9",
+          },
+        }
+      );
+      assert.equal(refreshedRes.status, 206);
+    } finally {
+      await new Promise<void>((resolve, reject) => s3TestServer.close((e) => (e ? reject(e) : resolve())));
+    }
+  });
+
+  it("handles HEAD-blocked buckets via 1-byte Range GET fallback, auto-heals clock skew, and surfaces safe 403/404 codes without masking failures", async () => {
+    resetState(true);
+    const logs: string[] = [];
+    const origError = console.error;
+    const origInfo = console.info;
+    console.error = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+    console.info = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+
+    let mode: "head_403_range_206" | "signature_403" | "skew_then_ok" | "bucket_fallback" = "head_403_range_206";
+    let sentOffsets: number[] = [];
+
+    const { S3Client } = await import("@aws-sdk/client-s3");
+    const mockSdkStorage = createS3StorageService(
+      {
+        BGMCLOUD_01_ENDPOINT: "https://s3-01.example.com",
+        BGMCLOUD_01_ACCESS_KEY_ID: "AKIA_MOCK_01",
+        BGMCLOUD_01_SECRET_ACCESS_KEY: "MOCK_SECRET_NEVER_LOG_ME_01",
+        BGMCLOUD_01_BUCKET: "env-actual-bucket",
+      },
+      (cfg) =>
+        new S3Client({
+          region: cfg.region,
+          endpoint: cfg.endpoint,
+          forcePathStyle: true,
+          requestChecksumCalculation: "WHEN_REQUIRED",
+          responseChecksumValidation: "WHEN_REQUIRED",
+          credentials: {
+            accessKeyId: cfg.accessKeyId,
+            secretAccessKey: cfg.secretAccessKey,
+          },
+          requestHandler: {
+            async handle(httpReq: { method: string; path: string; headers: Record<string, string> }) {
+              const makeBody = (xml: string) =>
+                new ReadableStream({
+                  start(controller) {
+                    if (xml) controller.enqueue(Buffer.from(xml, "utf8"));
+                    controller.close();
+                  },
+                });
+
+              if (mode === "head_403_range_206") {
+                if (httpReq.method === "HEAD") {
+                  return {
+                    response: {
+                      statusCode: 403,
+                      headers: {},
+                      body: makeBody(""),
+                    },
+                  };
+                }
+                if (httpReq.method === "GET") {
+                  assert.equal(httpReq.headers.range, "bytes=0-0");
+                  return {
+                    response: {
+                      statusCode: 206,
+                      headers: {
+                        "content-type": "video/mp4",
+                        "content-range": "bytes 0-0/409600",
+                        "content-length": "1",
+                      },
+                      body: makeBody("x"),
+                    },
+                  };
+                }
+              }
+              if (mode === "signature_403") {
+                return {
+                  response: {
+                    statusCode: 403,
+                    headers: { "content-type": "application/xml" },
+                    body: makeBody(
+                      "<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match</Message></Error>"
+                    ),
+                  },
+                };
+              }
+              if (mode === "skew_then_ok") {
+                if (sentOffsets.length === 0) {
+                  sentOffsets.push(0);
+                  const futureDate = new Date(Date.now() + 600_000).toUTCString();
+                  return {
+                    response: {
+                      statusCode: 403,
+                      headers: { date: futureDate, "content-type": "application/xml" },
+                      body: makeBody(
+                        "<Error><Code>RequestTimeTooSkewed</Code><Message>The difference between the request time and the current time is too large.</Message></Error>"
+                      ),
+                    },
+                  };
+                }
+                sentOffsets.push(1);
+                return {
+                  response: {
+                    statusCode: 200,
+                    headers: { "content-type": "video/mp4", "content-length": "8192" },
+                    body: makeBody(""),
+                  },
+                };
+              }
+              if (mode === "bucket_fallback") {
+                if (!httpReq.path.startsWith("/env-actual-bucket/")) {
+                  return {
+                    response: {
+                      statusCode: 404,
+                      headers: { "content-type": "application/xml" },
+                      body: makeBody("<Error><Code>NoSuchBucket</Code><Message>Bucket does not exist</Message></Error>"),
+                    },
+                  };
+                }
+                return {
+                  response: {
+                    statusCode: 200,
+                    headers: { "content-type": "video/mp4", "content-length": "65536" },
+                    body: makeBody(""),
+                  },
+                };
+              }
+              throw new Error("Unexpected request");
+            },
+          } as never,
+        })
+    );
+
+    const diagApp = createApp({
+      dbQuery: fakeQuery,
+      storage: mockSdkStorage,
+      env: {
+        NEON_DATABASE_URL: `postgresql://user:${dummyEnvSecret}@ep-test.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`,
+        BGMCLOUD_API_SECRET: dummyEnvSecret,
+        AUTH_SESSION_SECRET: dummyEnvSecret,
+        ADMIN_BOOTSTRAP_CODE: bootstrapCode,
+      },
+    });
+    const fetchHandler = createNeonFetchHandler(diagApp);
+
+    try {
+      const loginRes = await fetchHandler(
+        new Request("https://neon.example.com/v1/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ identifier: "viewer", password: secretUserPassword }),
+        })
+      );
+      const { accessToken } = (await loginRes.json()) as { accessToken: string };
+
+      // 1. HEAD blocked with 403 -> Range GET (bytes=0-0) recovers -> stream-url succeeds (HTTP 200)
+      mode = "head_403_range_206";
+      const okRangeRes = await fetchHandler(
+        new Request("https://neon.example.com/v1/videos/vid-01/stream-url", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${accessToken}` },
+        })
+      );
+      assert.equal(okRangeRes.status, 200);
+      const okRangeBody = (await okRangeRes.json()) as { sizeBytes: number | null; contentType: string | null };
+      assert.equal(okRangeBody.sizeBytes, 409600);
+      assert.equal(okRangeBody.contentType, "video/mp4");
+
+      // 2. SignatureDoesNotMatch (403) -> NOT hidden as 200; returns 502 + STORAGE_SIGNATURE_MISMATCH
+      mode = "signature_403";
+      const sigErrRes = await fetchHandler(
+        new Request("https://neon.example.com/v1/videos/vid-01/stream-url", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${accessToken}` },
+        })
+      );
+      assert.equal(sigErrRes.status, 502);
+      const sigErrBody = (await sigErrRes.json()) as {
+        code: string;
+        storageProject: string;
+        httpStatus: number;
+        storageErrorCode: string;
+      };
+      assert.equal(sigErrBody.code, "STORAGE_SIGNATURE_MISMATCH");
+      assert.equal(sigErrBody.storageProject, "bgmCloud-01");
+      assert.equal(sigErrBody.httpStatus, 403);
+      assert.equal(sigErrBody.storageErrorCode, "SignatureDoesNotMatch");
+
+      // 3. RequestTimeTooSkewed -> auto-calibrates clockOffsetMs and retries cleanly
+      mode = "skew_then_ok";
+      sentOffsets = [];
+      const skewHead = await mockSdkStorage.probeArchiveObject!("bgmCloud-01", "env-actual-bucket", "archive/clip.mp4");
+      assert.equal(skewHead.sizeBytes, 8192);
+      assert.ok(skewHead.clockSkewMs && Math.abs(skewHead.clockSkewMs) > 300_000);
+
+      // 4. DB bucket_name mismatch -> auto-falls back to BGMCLOUD_01_BUCKET within same project
+      mode = "bucket_fallback";
+      const fallbackHead = await mockSdkStorage.probeArchiveObject!("bgmCloud-01", "telegram-archive", "archive/clip.mp4");
+      assert.equal(fallbackHead.bucket, "env-actual-bucket");
+      assert.equal(fallbackHead.bucketFallbackUsed, true);
+
+      // Verify logs recorded structured stage/project/httpStatus/storageErrorCode and ZERO secrets
+      const combinedLogs = logs.join("\n");
+      assert.ok(combinedLogs.includes('"storageErrorCode":"SignatureDoesNotMatch"'));
+      assert.ok(combinedLogs.includes('"project":"bgmCloud-01"'));
+      assert.equal(combinedLogs.includes("MOCK_SECRET_NEVER_LOG_ME_01"), false);
+      assert.equal(combinedLogs.includes("AKIA_MOCK_01"), false);
+      assert.equal(combinedLogs.includes("X-Amz-Signature"), false);
+    } finally {
+      console.error = origError;
+      console.info = origInfo;
+    }
+
+    // Also verify missing storage project credentials return 503 STORAGE_CONFIG_MISSING cleanly
+    const unconfiguredStorage = createS3StorageService({});
+    await assert.rejects(
+      () => unconfiguredStorage.probeArchiveObject!("bgmCloud-04", "telegram-archive", "archive/clip.mp4"),
+      (err: unknown) =>
+        err instanceof StorageAccessError &&
+        err.clientStatus === 503 &&
+        err.errorCode === "STORAGE_CONFIG_MISSING" &&
+        err.diagnostic.stage === "config" &&
+        err.diagnostic.project === "bgmCloud-04"
+    );
   });
 });

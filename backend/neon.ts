@@ -47,6 +47,13 @@ export default defineConfig({
 
         // Optional configuration (Neon Functions auto-injects branch DATABASE_URL)
         NEON_DATABASE_URL: { value: process.env.NEON_DATABASE_URL, required: false },
+        BGMCLOUD_01_REGION: { value: process.env.BGMCLOUD_01_REGION, required: false },
+        BGMCLOUD_02_REGION: { value: process.env.BGMCLOUD_02_REGION, required: false },
+        BGMCLOUD_03_REGION: { value: process.env.BGMCLOUD_03_REGION, required: false },
+        BGMCLOUD_04_REGION: { value: process.env.BGMCLOUD_04_REGION, required: false },
+        BGMCLOUD_05_REGION: { value: process.env.BGMCLOUD_05_REGION, required: false },
+        STREAM_URL_TTL_SECONDS: { value: process.env.STREAM_URL_TTL_SECONDS, required: false },
+        DOWNLOAD_URL_TTL_SECONDS: { value: process.env.DOWNLOAD_URL_TTL_SECONDS, required: false },
         CORS_ALLOWED_ORIGIN: { value: process.env.CORS_ALLOWED_ORIGIN, required: false },
         OWNER_CONTACT_URL: { value: process.env.OWNER_CONTACT_URL, required: false },
         UNITY_S2S_SECRET: { value: process.env.UNITY_S2S_SECRET, required: false },

@@ -9,6 +9,7 @@ import {
   inferMediaMimeType,
   isValidStorageProjectId,
   STORAGE_REGION,
+  StorageAccessError,
   StorageProjectId,
   StorageService,
 } from "./storage.js";
@@ -876,12 +877,15 @@ export function createApp(deps: AppDependencies = {}): Express {
   app.post("/v1/videos/:videoId/stream-url", requireAuth, async (req: AuthedRequest, res) => {
     const videoId = req.params.videoId;
     if (!isValidVideoId(videoId)) {
-      res.status(400).json({ error: "Invalid videoId" });
+      res.status(400).json({ error: "Invalid videoId", code: "INVALID_VIDEO_ID" });
       return;
     }
     const controls = await getControls();
     if (!controls.streamingEnabled) {
-      res.status(423).json({ error: "Video streaming disabled by administrator" });
+      res.status(423).json({
+        error: "Video streaming disabled by administrator",
+        code: "STREAMING_DISABLED",
+      });
       return;
     }
     const videoRes = await dbQuery(
@@ -890,43 +894,132 @@ export function createApp(deps: AppDependencies = {}): Express {
     );
     const video = videoRes.rows[0];
     if (!video || !video.available || (!video.visible && req.auth!.role !== "ADMIN")) {
-      res.status(404).json({ error: "Video unavailable" });
+      res.status(404).json({ error: "Video unavailable", code: "VIDEO_UNAVAILABLE" });
       return;
     }
-    if (!isValidStorageProjectId(String(video.storage_project))) {
-      res.status(500).json({ error: "Invalid storage project routing" });
+    const projectRaw = String(video.storage_project);
+    if (!isValidStorageProjectId(projectRaw)) {
+      res.status(500).json({ error: "Invalid storage project routing", code: "INVALID_STORAGE_PROJECT" });
       return;
     }
-    const signedUrl = await storage.createReadOnlySignedGetUrl(
-      video.storage_project as StorageProjectId,
-      String(video.bucket_name),
-      String(video.object_key),
-      streamTtlSec
-    );
-    let headContentType: string | null = null;
-    let headSizeBytes: number | null = null;
+    const project = projectRaw as StorageProjectId;
+    const dbBucket = String(video.bucket_name ?? "");
+    const objectKey = String(video.object_key ?? "");
+
     try {
-      const head = await storage.headArchiveObject(
-        video.storage_project as StorageProjectId,
-        String(video.bucket_name),
-        String(video.object_key)
+      let resolvedBucket = dbBucket;
+      let headContentType: string | null = null;
+      let headSizeBytes: number | null = null;
+      let probeStage: string = "head_object";
+      let clockSkewAdjusted = false;
+      let bucketFallbackUsed = false;
+
+      if (typeof storage.probeArchiveObject === "function") {
+        const probe = await storage.probeArchiveObject(project, dbBucket, objectKey);
+        resolvedBucket = probe.bucket || dbBucket;
+        headContentType = probe.contentType;
+        headSizeBytes = probe.sizeBytes > 0 ? probe.sizeBytes : null;
+        probeStage = probe.probeStage ?? "head_object";
+        clockSkewAdjusted = Boolean(probe.clockSkewMs);
+        bucketFallbackUsed = Boolean(probe.bucketFallbackUsed);
+      } else {
+        try {
+          const head = await storage.headArchiveObject(project, dbBucket, objectKey);
+          resolvedBucket = head.bucket || dbBucket;
+          headContentType = head.contentType;
+          headSizeBytes = head.sizeBytes > 0 ? head.sizeBytes : null;
+        } catch (headErr) {
+          if (headErr instanceof StorageAccessError) {
+            throw headErr;
+          }
+          probeStage = "head_skipped";
+          console.warn(
+            JSON.stringify({
+              event: "stream_url_probe_fallback",
+              stage: "head_object",
+              project,
+              videoId,
+              httpStatus: null,
+              storageErrorCode: "HeadProbeUnavailable",
+            })
+          );
+        }
+      }
+
+      const signedUrl = await storage.createReadOnlySignedGetUrl(
+        project,
+        resolvedBucket,
+        objectKey,
+        streamTtlSec
       );
-      headContentType = head.contentType;
-      headSizeBytes = head.sizeBytes > 0 ? head.sizeBytes : null;
-    } catch {
-      // Non-fatal: presigned GET still works even if HEAD metadata probe is unavailable
+      const contentType = inferMediaMimeType(objectKey, headContentType);
+      const mediaKind = classifyMediaKind(objectKey, contentType);
+      const nowMs = Date.now();
+
+      console.info(
+        JSON.stringify({
+          event: "stream_url_issued",
+          stage: probeStage,
+          project,
+          videoId,
+          httpStatus: 200,
+          storageErrorCode: null,
+          clockSkewAdjusted,
+          bucketFallbackUsed,
+        })
+      );
+
+      res.json({
+        videoId: String(video.id),
+        signedUrl,
+        storageProject: project,
+        expiresAtEpochMs: nowMs + streamTtlSec * 1000,
+        serverTimeEpochMs: nowMs,
+        contentType,
+        mediaKind,
+        sizeBytes: headSizeBytes,
+      });
+    } catch (err) {
+      if (err instanceof StorageAccessError) {
+        console.error(
+          JSON.stringify({
+            event: "stream_url_failed",
+            stage: err.diagnostic.stage,
+            project: err.diagnostic.project,
+            videoId,
+            httpStatus: err.diagnostic.httpStatus,
+            storageErrorCode: err.diagnostic.storageErrorCode,
+            errorCode: err.errorCode,
+            bucketMismatch: err.diagnostic.bucketMismatch,
+          })
+        );
+        res.status(err.clientStatus).json({
+          error: err.message,
+          code: err.errorCode,
+          storageProject: project,
+          httpStatus: err.diagnostic.httpStatus,
+          storageErrorCode: err.diagnostic.storageErrorCode,
+        });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : "Unable to generate stream URL";
+      const isKeyError = msg.includes("Invalid archive object key");
+      console.error(
+        JSON.stringify({
+          event: "stream_url_failed",
+          stage: "presign",
+          project,
+          videoId,
+          httpStatus: isKeyError ? 422 : 502,
+          storageErrorCode: isKeyError ? "InvalidObjectKey" : "PresignError",
+        })
+      );
+      res.status(isKeyError ? 422 : 502).json({
+        error: isKeyError ? "Invalid archive object key" : "Unable to prepare video stream URL",
+        code: isKeyError ? "INVALID_OBJECT_KEY" : "STREAM_URL_FAILED",
+        storageProject: project,
+      });
     }
-    const contentType = inferMediaMimeType(String(video.object_key), headContentType);
-    const mediaKind = classifyMediaKind(String(video.object_key), contentType);
-    res.json({
-      videoId: String(video.id),
-      signedUrl,
-      storageProject: String(video.storage_project),
-      expiresAtEpochMs: Date.now() + streamTtlSec * 1000,
-      contentType,
-      mediaKind,
-      sizeBytes: headSizeBytes,
-    });
   });
 
   // ---------------- WATCHED HISTORY (strictly separate from offline save) ----------------
@@ -1022,28 +1115,77 @@ export function createApp(deps: AppDependencies = {}): Express {
       res.status(404).json({ error: "Video unavailable" });
       return;
     }
-    if (!isValidStorageProjectId(String(video.storage_project))) {
-      res.status(500).json({ error: "Invalid storage project routing" });
+    const projectRaw = String(video.storage_project);
+    if (!isValidStorageProjectId(projectRaw)) {
+      res.status(500).json({ error: "Invalid storage project routing", code: "INVALID_STORAGE_PROJECT" });
       return;
     }
-    const expiresAt = new Date(Date.now() + controls.offlineSaveExpiryHours * 3600 * 1000);
-    await dbQuery(
-      `INSERT INTO ks_offline_authorizations (id, user_id, video_id, expires_at)
-       VALUES ($1, $2, $3, $4)`,
-      [crypto.randomUUID(), req.auth!.userId, video.id, expiresAt]
-    );
-    const signedDownloadUrl = await storage.createReadOnlySignedGetUrl(
-      video.storage_project as StorageProjectId,
-      String(video.bucket_name),
-      String(video.object_key),
-      downloadTtlSec
-    );
-    res.json({
-      videoId: String(video.id),
-      signedDownloadUrl,
-      expiresAtEpochMs: expiresAt.getTime(),
-      storageProject: String(video.storage_project),
-    });
+    const project = projectRaw as StorageProjectId;
+    const dbBucket = String(video.bucket_name ?? "");
+    const objectKey = String(video.object_key ?? "");
+
+    try {
+      let resolvedBucket = dbBucket;
+      if (typeof storage.probeArchiveObject === "function") {
+        const probe = await storage.probeArchiveObject(project, dbBucket, objectKey);
+        resolvedBucket = probe.bucket || dbBucket;
+      }
+      const signedDownloadUrl = await storage.createReadOnlySignedGetUrl(
+        project,
+        resolvedBucket,
+        objectKey,
+        downloadTtlSec
+      );
+      const expiresAt = new Date(Date.now() + controls.offlineSaveExpiryHours * 3600 * 1000);
+      await dbQuery(
+        `INSERT INTO ks_offline_authorizations (id, user_id, video_id, expires_at)
+         VALUES ($1, $2, $3, $4)`,
+        [crypto.randomUUID(), req.auth!.userId, video.id, expiresAt]
+      );
+      res.json({
+        videoId: String(video.id),
+        signedDownloadUrl,
+        expiresAtEpochMs: expiresAt.getTime(),
+        storageProject: project,
+      });
+    } catch (err) {
+      if (err instanceof StorageAccessError) {
+        console.error(
+          JSON.stringify({
+            event: "offline_authorize_failed",
+            stage: err.diagnostic.stage,
+            project: err.diagnostic.project,
+            videoId,
+            httpStatus: err.diagnostic.httpStatus,
+            storageErrorCode: err.diagnostic.storageErrorCode,
+            errorCode: err.errorCode,
+          })
+        );
+        res.status(err.clientStatus).json({
+          error: err.message,
+          code: err.errorCode,
+          storageProject: project,
+          httpStatus: err.diagnostic.httpStatus,
+          storageErrorCode: err.diagnostic.storageErrorCode,
+        });
+        return;
+      }
+      console.error(
+        JSON.stringify({
+          event: "offline_authorize_failed",
+          stage: "presign",
+          project,
+          videoId,
+          httpStatus: 502,
+          storageErrorCode: "PresignError",
+        })
+      );
+      res.status(502).json({
+        error: "Unable to authorize offline download URL",
+        code: "OFFLINE_AUTHORIZE_FAILED",
+        storageProject: project,
+      });
+    }
   });
 
   app.post("/v1/ads/reward-verify", requireAuth, async (req: AuthedRequest, res) => {
@@ -1820,8 +1962,33 @@ export function createApp(deps: AppDependencies = {}): Express {
       });
       res.json(listing);
     } catch (err) {
-      console.error("Archive list error", err instanceof Error ? err.message : "unknown");
-      res.status(502).json({ error: "Unable to list objects for storage project" });
+      if (err instanceof StorageAccessError) {
+        console.error(
+          JSON.stringify({
+            event: "admin_storage_list_failed",
+            stage: err.diagnostic.stage,
+            project: err.diagnostic.project,
+            httpStatus: err.diagnostic.httpStatus,
+            storageErrorCode: err.diagnostic.storageErrorCode,
+          })
+        );
+        res.status(err.clientStatus).json({
+          error: err.message,
+          code: err.errorCode,
+          storageProject: project,
+        });
+        return;
+      }
+      console.error(
+        JSON.stringify({
+          event: "admin_storage_list_failed",
+          stage: "list_objects",
+          project,
+          httpStatus: 502,
+          storageErrorCode: err instanceof Error ? err.name : "Unknown",
+        })
+      );
+      res.status(502).json({ error: "Unable to list objects for storage project", code: "STORAGE_LIST_FAILED" });
     }
   });
 
