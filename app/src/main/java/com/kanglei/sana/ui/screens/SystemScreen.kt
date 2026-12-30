@@ -19,6 +19,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -36,6 +41,10 @@ import com.kanglei.sana.ui.components.formatRemaining
 import com.kanglei.sana.ui.theme.CrimsonDeep
 import com.kanglei.sana.ui.theme.MonoFontFamily
 import com.kanglei.sana.ui.theme.PureBlack
+import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun SystemScreen(
@@ -44,8 +53,20 @@ fun SystemScreen(
     readiness: ConfigReadiness,
     unityStatus: String,
     unityDiagnostics: UnityAdsDiagnostics = UnityAdsDiagnostics(),
+    onRetryBanner: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(unityDiagnostics.nextBannerRetryEpochMs) {
+        if (unityDiagnostics.nextBannerRetryEpochMs > 0L) {
+            while (System.currentTimeMillis() < unityDiagnostics.nextBannerRetryEpochMs) {
+                nowMs = System.currentTimeMillis()
+                delay(1_000L)
+            }
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -160,13 +181,56 @@ fun SystemScreen(
                 ConfigStatusRow("UNITY BANNER UNIT", readiness.unityBannerConfigured)
                 ConfigStatusRow("UNITY REWARDED UNIT", readiness.unityRewardedConfigured)
                 Text(
-                    text = "UNITY SDK: $unityStatus · MODE: ${unityDiagnostics.mode} · INIT: ${if (unityDiagnostics.initialized) "OK" else "NO"}",
+                    text = "UNITY SDK: $unityStatus · INIT: ${if (unityDiagnostics.initialized) "OK" else "NO"}",
                     fontFamily = MonoFontFamily,
                     fontSize = 10.sp,
                     color = CrimsonDeep
                 )
                 Text(
-                    text = "BANNER: ${unityDiagnostics.bannerState} · REWARDED: ${unityDiagnostics.rewardedState}",
+                    text = "MODE: ${unityDiagnostics.mode} (${if (unityDiagnostics.testModeExplicit) "EXPLICIT" else "DEFAULT"}) · PROD READY: ${if (unityDiagnostics.productionReady) "YES" else "NO"}",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    color = CrimsonDeep
+                )
+                Text(
+                    text = "BANNER: ${unityDiagnostics.bannerState} (${unityDiagnostics.bannerSize})",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    color = CrimsonDeep
+                )
+                Text(
+                    text = "BANNER RESULT: ${unityDiagnostics.lastBannerResult} · ATTEMPTS: ${unityDiagnostics.bannerAttemptCount} · NO FILL: ${unityDiagnostics.bannerNoFillCount}",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    color = CrimsonDeep
+                )
+                if (unityDiagnostics.lastBannerAttemptEpochMs > 0L) {
+                    val formattedTime = remember(unityDiagnostics.lastBannerAttemptEpochMs) {
+                        SimpleDateFormat("HH:mm:ss", Locale.US)
+                            .format(Date(unityDiagnostics.lastBannerAttemptEpochMs))
+                    }
+                    Text(
+                        text = "LAST BANNER REQUEST: $formattedTime",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 10.sp,
+                        color = CrimsonDeep
+                    )
+                }
+                val retryRemainingSec = if (unityDiagnostics.nextBannerRetryEpochMs > nowMs) {
+                    ((unityDiagnostics.nextBannerRetryEpochMs - nowMs) / 1000L).coerceAtLeast(1L)
+                } else {
+                    0L
+                }
+                if (retryRemainingSec > 0L) {
+                    Text(
+                        text = "NEXT AUTO-RETRY IN: ${retryRemainingSec}s",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 10.sp,
+                        color = CrimsonDeep
+                    )
+                }
+                Text(
+                    text = "REWARDED: ${unityDiagnostics.rewardedState}",
                     fontFamily = MonoFontFamily,
                     fontSize = 10.sp,
                     color = CrimsonDeep
@@ -187,12 +251,28 @@ fun SystemScreen(
                         color = CrimsonDeep
                     )
                 }
+                if (unityDiagnostics.bannerNoFillCount > 0 || unityDiagnostics.lastBannerResult == "NO_FILL") {
+                    Text(
+                        text = "NO_FILL indicates Unity Ads returned no live ad inventory for this placement/device. Confirm Dashboard activation, ad unit ID, and production fill; no fake ads are shown.",
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
                 unityDiagnostics.lastRewardedError?.let { err ->
                     Text(
                         text = "REWARDED ERR: $err",
                         fontFamily = MonoFontFamily,
                         fontSize = 10.sp,
                         color = CrimsonDeep
+                    )
+                }
+                if (readiness.unityGameIdConfigured && readiness.unityBannerConfigured) {
+                    Spacer(Modifier.height(4.dp))
+                    CrimsonActionButton(
+                        label = "RETRY BANNER",
+                        filled = false,
+                        onClick = onRetryBanner,
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "system_retry_banner_button"
                     )
                 }
                 readiness.warnings.forEach { warning ->

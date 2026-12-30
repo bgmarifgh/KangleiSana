@@ -3,6 +3,7 @@ package com.kanglei.sana
 import android.app.Application
 import com.example.BuildConfig
 import com.kanglei.sana.ads.UnityAdsManager
+import com.kanglei.sana.core.config.HomePreferencesStore
 import com.kanglei.sana.core.security.EncryptedMediaStorage
 import com.kanglei.sana.core.security.KeystoreCryptoManager
 import com.kanglei.sana.core.security.SecurePlaybackStateStore
@@ -16,6 +17,7 @@ class AppContainer(application: Application) {
     val cryptoManager = KeystoreCryptoManager()
     val sessionTokenStore = SessionTokenStore(application, cryptoManager)
     val playbackStateStore = SecurePlaybackStateStore(application, cryptoManager)
+    val homePreferencesStore = HomePreferencesStore(application)
 
     // API-only client (attaches Bearer token strictly to BGMCloud API host)
     val apiOkHttpClient: OkHttpClient = NetworkClientFactory.createOkHttpClient(

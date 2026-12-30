@@ -7,6 +7,8 @@ import com.kanglei.sana.ads.AdRewardOutcome
 import com.kanglei.sana.ads.UnityAdsManager
 import com.kanglei.sana.core.config.BackendConfig
 import com.kanglei.sana.core.config.ConfigReadiness
+import com.kanglei.sana.core.config.HomeLayoutMode
+import com.kanglei.sana.core.config.HomePreferencesStore
 import com.kanglei.sana.core.security.SavedPlaybackState
 import com.kanglei.sana.core.security.SecurePlaybackStateStore
 import com.kanglei.sana.core.security.StoredSession
@@ -33,6 +35,9 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicReference
 
 enum class AppRoute {
     HOME,
@@ -69,6 +74,10 @@ data class MainUiState(
     val authLoading: Boolean = false,
     val authError: String? = null,
     val catalogLoading: Boolean = false,
+    val catalogLoadingMore: Boolean = false,
+    val catalogPage: Int = 1,
+    val catalogHasMore: Boolean = false,
+    val homeLayoutMode: HomeLayoutMode = HomeLayoutMode.GRID,
     val statusBanner: String? = null,
     val searchQuery: String = "",
     val selectedBucket: String? = null,
@@ -93,11 +102,14 @@ data class MainUiState(
 class MainViewModel(
     val repository: KangleiSanaRepository,
     val adsManager: UnityAdsManager,
-    private val playbackStateStore: SecurePlaybackStateStore? = null
+    private val playbackStateStore: SecurePlaybackStateStore? = null,
+    private val homePreferencesStore: HomePreferencesStore? = null
 ) : ViewModel() {
 
     // Dedicated non-cancellable scope so state flushes during onPause/onStop finish cleanly
     private val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val snapshotMutex = Mutex()
+    private val pendingSnapshot = AtomicReference<SavedPlaybackState?>(null)
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -170,10 +182,14 @@ class MainViewModel(
                 repository.logout()
             }
             cachedRestoreState = playbackStateStore?.read()
+            val savedLayout = runCatching {
+                homePreferencesStore?.getLayoutMode()
+            }.getOrNull() ?: HomeLayoutMode.GRID
             _uiState.update {
                 it.copy(
                     session = null,
                     bootChecked = true,
+                    homeLayoutMode = savedLayout,
                     configReadiness = BackendConfig.readiness()
                 )
             }
@@ -305,7 +321,7 @@ class MainViewModel(
                     it.copy(statusBanner = "Previously watched offline video is no longer available.")
                 }
             }
-            refreshCatalog()
+            refreshCatalog(preserveBanner = true)
             return
         }
 
@@ -467,8 +483,14 @@ class MainViewModel(
 
     private fun persistSnapshotAsync(snapshot: SavedPlaybackState) {
         val store = playbackStateStore ?: return
+        pendingSnapshot.set(snapshot)
         persistenceScope.launch {
-            runCatching { store.save(snapshot) }
+            snapshotMutex.withLock {
+                while (true) {
+                    val next = pendingSnapshot.getAndSet(null) ?: break
+                    runCatching { store.save(next) }
+                }
+            }
         }
     }
 
@@ -565,13 +587,37 @@ class MainViewModel(
         return false
     }
 
+    fun setHomeLayoutMode(mode: HomeLayoutMode) {
+        _uiState.update { it.copy(homeLayoutMode = mode) }
+        val store = homePreferencesStore ?: return
+        persistenceScope.launch {
+            runCatching { store.setLayoutMode(mode) }
+        }
+    }
+
     fun setSearchQuery(query: String) {
-        _uiState.update { it.copy(searchQuery = query, catalogScrollIndex = 0, catalogScrollOffsetPx = 0) }
+        _uiState.update {
+            it.copy(
+                searchQuery = query,
+                catalogScrollIndex = 0,
+                catalogScrollOffsetPx = 0,
+                catalogPage = 1,
+                catalogHasMore = false
+            )
+        }
         persistPlaybackStateNow()
     }
 
     fun setBucketFilter(bucket: String?) {
-        _uiState.update { it.copy(selectedBucket = bucket, catalogScrollIndex = 0, catalogScrollOffsetPx = 0) }
+        _uiState.update {
+            it.copy(
+                selectedBucket = bucket,
+                catalogScrollIndex = 0,
+                catalogScrollOffsetPx = 0,
+                catalogPage = 1,
+                catalogHasMore = false
+            )
+        }
         persistPlaybackStateNow()
     }
 
@@ -592,20 +638,71 @@ class MainViewModel(
         persistPlaybackStateNow()
     }
 
-    fun refreshCatalog() {
+    fun refreshCatalog(preserveBanner: Boolean = false) {
         viewModelScope.launch {
-            refreshCatalogSuspend()
+            refreshCatalogSuspend(preserveBanner = preserveBanner)
         }
     }
 
-    private suspend fun refreshCatalogSuspend() {
-        _uiState.update { it.copy(catalogLoading = true, statusBanner = null) }
+    fun loadMoreCatalog() {
+        val snapshot = _uiState.value
+        if (snapshot.catalogLoading || snapshot.catalogLoadingMore || !snapshot.catalogHasMore) return
+        if (!repository.isBackendConfigured) return
+        val nextPage = snapshot.catalogPage + 1
+        viewModelScope.launch {
+            _uiState.update { it.copy(catalogLoadingMore = true) }
+            when (val res = repository.refreshCatalog(
+                query = _uiState.value.searchQuery,
+                bucket = _uiState.value.selectedBucket,
+                page = nextPage,
+                pageSize = CATALOG_PAGE_SIZE
+            )) {
+                is RepoResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            catalogLoadingMore = false,
+                            catalogPage = nextPage,
+                            catalogHasMore = res.data >= CATALOG_PAGE_SIZE
+                        )
+                    }
+                }
+                is RepoResult.Failure -> {
+                    if (res.requiresReauth) {
+                        lockForReauthentication(reason = res.message)
+                    } else {
+                        _uiState.update {
+                            it.copy(catalogLoadingMore = false, statusBanner = res.message)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshCatalogSuspend(preserveBanner: Boolean = false) {
+        _uiState.update {
+            it.copy(
+                catalogLoading = true,
+                catalogLoadingMore = false,
+                catalogPage = 1,
+                statusBanner = if (preserveBanner) it.statusBanner else null
+            )
+        }
         when (val res = repository.refreshCatalog(
             query = _uiState.value.searchQuery,
-            bucket = _uiState.value.selectedBucket
+            bucket = _uiState.value.selectedBucket,
+            page = 1,
+            pageSize = CATALOG_PAGE_SIZE
         )) {
             is RepoResult.Success -> {
-                _uiState.update { it.copy(catalogLoading = false, statusBanner = null) }
+                _uiState.update {
+                    it.copy(
+                        catalogLoading = false,
+                        catalogPage = 1,
+                        catalogHasMore = res.data >= CATALOG_PAGE_SIZE,
+                        statusBanner = if (preserveBanner) it.statusBanner else null
+                    )
+                }
             }
             is RepoResult.Failure -> {
                 if (res.requiresReauth) {
@@ -854,14 +951,19 @@ class MainViewModel(
         _uiState.update { it.copy(statusBanner = null, rewardStatus = null) }
     }
 
+    companion object {
+        const val CATALOG_PAGE_SIZE = 100
+    }
+
     class Factory(
         private val repository: KangleiSanaRepository,
         private val adsManager: UnityAdsManager,
-        private val playbackStateStore: SecurePlaybackStateStore? = null
+        private val playbackStateStore: SecurePlaybackStateStore? = null,
+        private val homePreferencesStore: HomePreferencesStore? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return MainViewModel(repository, adsManager, playbackStateStore) as T
+            return MainViewModel(repository, adsManager, playbackStateStore, homePreferencesStore) as T
         }
     }
 }

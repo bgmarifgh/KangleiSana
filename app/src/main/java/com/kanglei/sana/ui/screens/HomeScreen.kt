@@ -10,19 +10,25 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -34,8 +40,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,8 +56,8 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.kanglei.sana.ads.UnityAdsManager
 import com.kanglei.sana.ads.UnityBannerSlot
-import kotlinx.coroutines.flow.distinctUntilChanged
 import com.kanglei.sana.core.config.BackendConfig
+import com.kanglei.sana.core.config.HomeLayoutMode
 import com.kanglei.sana.data.local.BackendControlsEntity
 import com.kanglei.sana.data.local.CachedVideoEntity
 import com.kanglei.sana.ui.components.CrimsonActionButton
@@ -61,6 +69,7 @@ import com.kanglei.sana.ui.components.formatDuration
 import com.kanglei.sana.ui.theme.CrimsonDeep
 import com.kanglei.sana.ui.theme.MonoFontFamily
 import com.kanglei.sana.ui.theme.PureBlack
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 @Composable
 fun HomeScreen(
@@ -70,18 +79,23 @@ fun HomeScreen(
     savingProgress: Map<String, Float>,
     controls: BackendControlsEntity,
     adsManager: UnityAdsManager,
+    layoutMode: HomeLayoutMode = HomeLayoutMode.GRID,
     searchQuery: String,
     selectedBucket: String?,
     shuffleMode: Boolean,
     initialScrollIndex: Int = 0,
     initialScrollOffsetPx: Int = 0,
     loading: Boolean,
+    loadingMore: Boolean = false,
+    hasMore: Boolean = false,
     statusBanner: String?,
     backendConfigured: Boolean,
+    onLayoutModeChange: (HomeLayoutMode) -> Unit = {},
     onSearchChange: (String) -> Unit,
     onBucketChange: (String?) -> Unit,
     onToggleShuffle: () -> Unit,
     onScrollPositionChanged: (Int, Int) -> Unit = { _, _ -> },
+    onLoadMore: () -> Unit = {},
     onRefresh: () -> Unit,
     onOpenFeedAt: (Int) -> Unit,
     onSaveVideo: (CachedVideoEntity) -> Unit,
@@ -91,14 +105,55 @@ fun HomeScreen(
         initialFirstVisibleItemIndex = initialScrollIndex.coerceAtLeast(0),
         initialFirstVisibleItemScrollOffset = initialScrollOffsetPx.coerceAtLeast(0)
     )
+    val gridState = rememberLazyGridState(
+        initialFirstVisibleItemIndex = initialScrollIndex.coerceAtLeast(0),
+        initialFirstVisibleItemScrollOffset = initialScrollOffsetPx.coerceAtLeast(0)
+    )
+    val currentCatalogSize = rememberUpdatedState(catalog.size)
+    val currentHasMore = rememberUpdatedState(hasMore)
+    val currentLoadingMore = rememberUpdatedState(loadingMore)
+    val currentLoading = rememberUpdatedState(loading)
+    val currentOnLoadMore = rememberUpdatedState(onLoadMore)
 
-    LaunchedEffect(listState) {
+    LaunchedEffect(listState, layoutMode) {
+        if (layoutMode != HomeLayoutMode.LIST) return@LaunchedEffect
         snapshotFlow {
-            listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+            Triple(
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset,
+                listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            )
         }
             .distinctUntilChanged()
-            .collect { (idx, offset) ->
+            .collect { (idx, offset, lastVisible) ->
                 onScrollPositionChanged(idx, offset)
+                val total = currentCatalogSize.value
+                if (total > 0 && currentHasMore.value && !currentLoadingMore.value && !currentLoading.value &&
+                    lastVisible >= total - 6
+                ) {
+                    currentOnLoadMore.value()
+                }
+            }
+    }
+
+    LaunchedEffect(gridState, layoutMode) {
+        if (layoutMode != HomeLayoutMode.GRID) return@LaunchedEffect
+        snapshotFlow {
+            Triple(
+                gridState.firstVisibleItemIndex,
+                gridState.firstVisibleItemScrollOffset,
+                gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            )
+        }
+            .distinctUntilChanged()
+            .collect { (idx, offset, lastVisible) ->
+                onScrollPositionChanged(idx, offset)
+                val total = currentCatalogSize.value
+                if (total > 0 && currentHasMore.value && !currentLoadingMore.value && !currentLoading.value &&
+                    lastVisible >= total - 6
+                ) {
+                    currentOnLoadMore.value()
+                }
             }
     }
 
@@ -222,17 +277,53 @@ fun HomeScreen(
             }
         }
 
+        // Compact catalogue count & persisted layout switch (GRID default / LIST)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = if (hasMore) "${catalog.size} LOADED · MORE" else "${catalog.size} ITEMS",
+                fontFamily = MonoFontFamily,
+                fontSize = 10.sp,
+                letterSpacing = 1.sp,
+                color = CrimsonDeep
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LayoutToggleButton(
+                    label = "GRID",
+                    icon = Icons.Default.GridView,
+                    selected = layoutMode == HomeLayoutMode.GRID,
+                    onClick = { onLayoutModeChange(HomeLayoutMode.GRID) },
+                    testTag = "home_layout_grid"
+                )
+                LayoutToggleButton(
+                    label = "LIST",
+                    icon = Icons.AutoMirrored.Filled.ViewList,
+                    selected = layoutMode == HomeLayoutMode.LIST,
+                    onClick = { onLayoutModeChange(HomeLayoutMode.LIST) },
+                    testTag = "home_layout_list"
+                )
+            }
+        }
+
         if (loading) {
             LinearProgressIndicator(
                 color = CrimsonDeep,
                 trackColor = PureBlack,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
             )
         }
 
-        // Catalogue list
+        // Catalogue view (GRID Preview default / LIST View preserved)
         Box(modifier = Modifier.weight(1f)) {
             if (catalog.isEmpty()) {
                 Column(
@@ -265,11 +356,34 @@ fun HomeScreen(
                         testTag = "empty_refresh_button"
                     )
                 }
+            } else if (layoutMode == HomeLayoutMode.GRID) {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 156.dp),
+                    state = gridState,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.testTag("home_grid_view")
+                ) {
+                    gridItemsIndexed(catalog, key = { _, item -> item.id }) { index, video ->
+                        VideoPreviewGridCard(
+                            video = video,
+                            isWatched = video.id in watchedIds,
+                            isSaved = video.id in savedIds,
+                            savingProgress = savingProgress[video.id],
+                            offlineSaveEnabled = controls.offlineSaveEnabled,
+                            streamingEnabled = controls.streamingEnabled,
+                            onPlay = { onOpenFeedAt(index) },
+                            onSave = { onSaveVideo(video) }
+                        )
+                    }
+                }
             } else {
                 LazyColumn(
                     state = listState,
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.testTag("home_list_view")
                 ) {
                     itemsIndexed(catalog, key = { _, item -> item.id }) { index, video ->
                         val isWatched = video.id in watchedIds
@@ -290,12 +404,263 @@ fun HomeScreen(
             }
         }
 
+        if (loadingMore) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                LinearProgressIndicator(
+                    color = CrimsonDeep,
+                    trackColor = PureBlack,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "LOADING MORE...",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 9.sp,
+                    letterSpacing = 1.sp,
+                    color = CrimsonDeep
+                )
+            }
+        }
+
         // Unity Banner Ad strictly on Home screen bottom (never over full-screen video)
         UnityBannerSlot(
             enabledByBackend = controls.bannerAdsEnabled,
             adsManager = adsManager,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
         )
+    }
+}
+
+@Composable
+private fun LayoutToggleButton(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    Row(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .background(if (selected) CrimsonDeep else PureBlack)
+            .border(1.dp, CrimsonDeep)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (selected) PureBlack else CrimsonDeep,
+            modifier = Modifier.size(16.dp)
+        )
+        Text(
+            text = label,
+            fontFamily = MonoFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 10.sp,
+            letterSpacing = 0.8.sp,
+            color = if (selected) PureBlack else CrimsonDeep
+        )
+    }
+}
+
+private fun shortBucketLabel(storageProject: String): String {
+    val suffix = storageProject.substringAfterLast('-', storageProject)
+    return suffix.take(4).uppercase()
+}
+
+@Composable
+private fun VideoPreviewGridCard(
+    video: CachedVideoEntity,
+    isWatched: Boolean,
+    isSaved: Boolean,
+    savingProgress: Float?,
+    offlineSaveEnabled: Boolean,
+    streamingEnabled: Boolean,
+    onPlay: () -> Unit,
+    onSave: () -> Unit
+) {
+    val playable = video.available && streamingEnabled
+    val orientationTag = if (video.width > video.height) "LAND" else "PORT"
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(PureBlack)
+            .border(1.dp, CrimsonDeep)
+            .clickable(enabled = playable, onClick = onPlay)
+            .testTag("video_grid_card_${video.id}")
+    ) {
+        // Honest crimson/black video preview placeholder (archive has no thumbnail URLs; never downloads full video)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 10f)
+                .background(PureBlack)
+                .border(1.dp, CrimsonDeep)
+                .padding(8.dp)
+        ) {
+            // Top-left storage bucket index
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .background(PureBlack)
+                    .border(1.dp, CrimsonDeep)
+                    .padding(horizontal = 5.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = shortBucketLabel(video.storageProject),
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.sp,
+                    color = CrimsonDeep
+                )
+            }
+
+            // Top-right orientation indicator
+            Text(
+                text = orientationTag,
+                fontFamily = MonoFontFamily,
+                fontSize = 9.sp,
+                color = CrimsonDeep,
+                modifier = Modifier.align(Alignment.TopEnd)
+            )
+
+            // Center play affordance
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(38.dp)
+                    .background(if (playable) CrimsonDeep else PureBlack)
+                    .border(1.dp, CrimsonDeep),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = stringResource(R.string.action_play),
+                    tint = if (playable) PureBlack else CrimsonDeep,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+
+            // Bottom-right duration badge when available
+            if (video.durationMs > 0L) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .background(PureBlack)
+                        .border(1.dp, CrimsonDeep)
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = formatDuration(video.durationMs),
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 9.sp,
+                        color = CrimsonDeep
+                    )
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = video.title,
+                style = MaterialTheme.typography.titleSmall,
+                color = CrimsonDeep,
+                maxLines = 2,
+                minLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = formatBytes(video.sizeBytes),
+                    fontFamily = MonoFontFamily,
+                    fontSize = 9.sp,
+                    color = CrimsonDeep,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (video.available && offlineSaveEnabled && !isSaved && savingProgress == null) {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .border(1.dp, CrimsonDeep)
+                            .clickable(onClick = onSave)
+                            .padding(8.dp)
+                            .testTag("save_video_${video.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = stringResource(R.string.cd_save_video),
+                            tint = CrimsonDeep,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (!video.available) {
+                    StateChip(label = stringResource(R.string.state_unavailable), filled = false)
+                } else {
+                    StateChip(label = stringResource(R.string.state_streaming), filled = false)
+                }
+                if (isWatched) {
+                    StateChip(label = stringResource(R.string.state_watched), filled = false)
+                }
+                if (isSaved) {
+                    StateChip(label = stringResource(R.string.state_saved), filled = true)
+                }
+                if (!video.visible) {
+                    StateChip(label = "HIDDEN", filled = false)
+                }
+            }
+
+            if (savingProgress != null) {
+                LinearProgressIndicator(
+                    progress = { savingProgress.coerceIn(0f, 1f) },
+                    color = CrimsonDeep,
+                    trackColor = PureBlack,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, CrimsonDeep)
+                        .height(6.dp)
+                )
+                Text(
+                    text = "ENCRYPTING ${(savingProgress * 100).toInt()}%",
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.sp,
+                    color = CrimsonDeep
+                )
+            }
+        }
     }
 }
 

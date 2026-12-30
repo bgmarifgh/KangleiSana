@@ -2,6 +2,8 @@ package com.kanglei.sana.ads
 
 import android.app.Activity
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -38,6 +40,7 @@ import com.unity3d.ads.UnityAdsShowOptions
 import com.unity3d.services.banners.BannerErrorInfo
 import com.unity3d.services.banners.BannerView
 import com.unity3d.services.banners.UnityBannerSize
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -51,13 +54,70 @@ sealed interface AdRewardOutcome {
 
 data class UnityAdsDiagnostics(
     val mode: String = if (BackendConfig.unityTestMode) "TEST" else "PRODUCTION",
+    val testModeExplicit: Boolean = BackendConfig.unityTestModeExplicit,
+    val productionReady: Boolean = BackendConfig.readiness().unityProductionReady,
     val initialized: Boolean = false,
     val initError: String? = null,
     val rewardedState: String = "IDLE",
     val lastRewardedError: String? = null,
     val bannerState: String = "IDLE",
-    val lastBannerError: String? = null
+    val bannerSize: String = "${BannerRetryPolicy.BANNER_WIDTH}x${BannerRetryPolicy.BANNER_HEIGHT}",
+    val lastBannerResult: String = "NONE",
+    val lastBannerError: String? = null,
+    val bannerAttemptCount: Int = 0,
+    val bannerNoFillCount: Int = 0,
+    val lastBannerAttemptEpochMs: Long = 0L,
+    val nextBannerRetryEpochMs: Long = 0L
 )
+
+/**
+ * Pure retry/backoff policy for Unity banner loading.
+ * Prevents tight request loops, duplicate concurrent requests, and futile retries on config errors.
+ */
+object BannerRetryPolicy {
+    const val BANNER_WIDTH = 320
+    const val BANNER_HEIGHT = 50
+    const val MAX_AUTO_RETRIES = 3
+    const val MANUAL_RETRY_COOLDOWN_MS = 5_000L
+
+    private val BACKOFF_MS = longArrayOf(30_000L, 60_000L, 120_000L)
+
+    fun isRetryableErrorCode(code: String): Boolean {
+        return when (code.uppercase()) {
+            "NO_FILL", "WEBVIEW_ERROR", "UNKNOWN", "TIMEOUT", "NETWORK_ERROR" -> true
+            "NATIVE_ERROR", "INVALID_CONFIGURATION", "INVALID_PLACEMENT" -> false
+            else -> true
+        }
+    }
+
+    /**
+     * Returns backoff delay in milliseconds for a failed attempt (1-indexed),
+     * or null when auto-retry should stop.
+     */
+    fun nextAutoRetryDelayMs(consecutiveFailures: Int, errorCode: String): Long? {
+        if (!isRetryableErrorCode(errorCode)) return null
+        if (consecutiveFailures <= 0 || consecutiveFailures > MAX_AUTO_RETRIES) return null
+        val idx = (consecutiveFailures - 1).coerceIn(0, BACKOFF_MS.lastIndex)
+        return BACKOFF_MS[idx]
+    }
+
+    fun canIssueLoad(
+        nowMs: Long,
+        inFlight: Boolean,
+        isLoaded: Boolean,
+        lastAttemptMs: Long,
+        nextRetryEpochMs: Long,
+        manual: Boolean
+    ): Boolean {
+        if (inFlight) return false
+        if (isLoaded && !manual) return false
+        if (manual) {
+            return lastAttemptMs == 0L || (nowMs - lastAttemptMs) >= MANUAL_RETRY_COOLDOWN_MS
+        }
+        if (nextRetryEpochMs > 0L && nowMs < nextRetryEpochMs) return false
+        return true
+    }
+}
 
 /**
  * Direct official Unity Ads Android SDK integration (com.unity3d.ads:unity-ads).
@@ -66,20 +126,29 @@ data class UnityAdsDiagnostics(
  * Guarantees:
  * - Single guarded initialization per process (never duplicates initialize calls).
  * - Waits for initialization completion before loading Banner or Rewarded ads.
- * - Handles NO_FILL, network errors, and SDK init failures honestly with diagnostic logs.
+ * - Network connectivity check distinguishes offline devices from genuine SDK NO_FILL.
+ * - Backoff retry policy prevents tight banner request loops and duplicate concurrent loads.
  * - Tracks in-flight rewarded display so in-app AdUnitActivity does not trigger app-lock.
- * - Never exposes production IDs or credentials in source code or logs.
+ * - Never displays fake advertisements or exposes production IDs/credentials in logs.
  */
 class UnityAdsManager(private val appContext: Context) {
 
     private val initializing = AtomicBoolean(false)
     private val rewardLoading = AtomicBoolean(false)
+    private val bannerInFlight = AtomicBoolean(false)
+    @Volatile
+    private var bannerLoaded = false
+    @Volatile
+    private var consecutiveBannerFailures = 0
 
     private val _initialized = MutableStateFlow(false)
     val initialized: StateFlow<Boolean> = _initialized.asStateFlow()
 
     private val _isShowingAd = MutableStateFlow(false)
     val isShowingAd: StateFlow<Boolean> = _isShowingAd.asStateFlow()
+
+    private val _bannerRetryNonce = MutableStateFlow(0)
+    val bannerRetryNonce: StateFlow<Int> = _bannerRetryNonce.asStateFlow()
 
     private val _statusMessage = MutableStateFlow(
         if (BackendConfig.isUnityGameIdConfigured()) {
@@ -98,15 +167,29 @@ class UnityAdsManager(private val appContext: Context) {
 
     private fun modeLabel(): String = if (BackendConfig.unityTestMode) "TEST" else "PRODUCTION"
 
+    fun hasNetworkConnection(): Boolean {
+        return runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return true
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }.getOrDefault(true)
+    }
+
     fun initializeIfConfigured() {
         val mode = modeLabel()
+        val readiness = BackendConfig.readiness()
         if (!BackendConfig.isUnityGameIdConfigured()) {
             _initialized.value = false
             _statusMessage.value = "NOT CONFIGURED"
             _diagnostics.value = _diagnostics.value.copy(
                 mode = mode,
+                testModeExplicit = readiness.unityTestModeExplicit,
+                productionReady = readiness.unityProductionReady,
                 initialized = false,
-                initError = "UNITY_GAME_ID missing or non-numeric"
+                initError = "UNITY_GAME_ID missing or non-numeric",
+                bannerState = "CONFIG REQUIRED"
             )
             Log.w(TAG, "Unity Ads init skipped: UNITY_GAME_ID is missing or invalid (mode=$mode)")
             return
@@ -117,6 +200,8 @@ class UnityAdsManager(private val appContext: Context) {
             _statusMessage.value = if (BackendConfig.unityTestMode) "TEST MODE READY" else "PRODUCTION READY"
             _diagnostics.value = _diagnostics.value.copy(
                 mode = mode,
+                testModeExplicit = readiness.unityTestModeExplicit,
+                productionReady = readiness.unityProductionReady,
                 initialized = true,
                 initError = null
             )
@@ -130,6 +215,12 @@ class UnityAdsManager(private val appContext: Context) {
             return
         }
 
+        _diagnostics.value = _diagnostics.value.copy(
+            mode = mode,
+            testModeExplicit = readiness.unityTestModeExplicit,
+            productionReady = readiness.unityProductionReady,
+            bannerState = "WAITING FOR INIT"
+        )
         Log.i(
             TAG,
             "Initializing Unity Ads SDK mode=$mode bannerConfigured=${BackendConfig.isUnityBannerConfigured()} " +
@@ -169,7 +260,8 @@ class UnityAdsManager(private val appContext: Context) {
                         _diagnostics.value = _diagnostics.value.copy(
                             mode = mode,
                             initialized = false,
-                            initError = detail
+                            initError = detail,
+                            bannerState = "INIT FAILED"
                         )
                         Log.e(TAG, "Unity Ads initialization failed mode=$mode $detail")
                     }
@@ -183,10 +275,161 @@ class UnityAdsManager(private val appContext: Context) {
             _diagnostics.value = _diagnostics.value.copy(
                 mode = mode,
                 initialized = false,
-                initError = detail
+                initError = detail,
+                bannerState = "SDK UNAVAILABLE"
             )
             Log.e(TAG, "Unity Ads initialize threw exception: $detail")
         }
+    }
+
+    /**
+     * Checks policy + network before a BannerView triggers load().
+     * Returns true if the caller may proceed to call bannerView.load().
+     */
+    fun beginBannerLoadAttempt(manual: Boolean = false): Boolean {
+        if (!BackendConfig.isUnityGameIdConfigured() || !BackendConfig.isUnityBannerConfigured()) {
+            _diagnostics.value = _diagnostics.value.copy(
+                bannerState = "CONFIG REQUIRED",
+                lastBannerResult = "CONFIG_MISSING",
+                lastBannerError = "UNITY_GAME_ID or UNITY_BANNER_AD_UNIT_ID missing"
+            )
+            return false
+        }
+        if (!_initialized.value || !UnityAds.isInitialized) {
+            _diagnostics.value = _diagnostics.value.copy(bannerState = "WAITING FOR INIT")
+            return false
+        }
+        if (!hasNetworkConnection()) {
+            val now = System.currentTimeMillis()
+            _diagnostics.value = _diagnostics.value.copy(
+                bannerState = "NO NETWORK",
+                lastBannerResult = "NO_NETWORK",
+                lastBannerError = "Device reports no active internet capability.",
+                lastBannerAttemptEpochMs = now,
+                nextBannerRetryEpochMs = now + 30_000L
+            )
+            Log.w(TAG, "Unity banner load skipped: no active network connection.")
+            return false
+        }
+
+        val now = System.currentTimeMillis()
+        val diag = _diagnostics.value
+        val allowed = BannerRetryPolicy.canIssueLoad(
+            nowMs = now,
+            inFlight = bannerInFlight.get(),
+            isLoaded = bannerLoaded,
+            lastAttemptMs = diag.lastBannerAttemptEpochMs,
+            nextRetryEpochMs = diag.nextBannerRetryEpochMs,
+            manual = manual
+        )
+        if (!allowed) {
+            return false
+        }
+        if (!bannerInFlight.compareAndSet(false, true)) {
+            return false
+        }
+        _diagnostics.value = diag.copy(
+            bannerState = "LOADING",
+            lastBannerResult = "REQUESTED",
+            bannerAttemptCount = diag.bannerAttemptCount + 1,
+            lastBannerAttemptEpochMs = now,
+            nextBannerRetryEpochMs = 0L
+        )
+        Log.d(
+            TAG,
+            "Requesting Unity banner (${BannerRetryPolicy.BANNER_WIDTH}x${BannerRetryPolicy.BANNER_HEIGHT}) " +
+                "mode=${modeLabel()} attempt=${diag.bannerAttemptCount + 1} manual=$manual"
+        )
+        return true
+    }
+
+    fun onBannerLoadSucceeded() {
+        bannerInFlight.set(false)
+        bannerLoaded = true
+        consecutiveBannerFailures = 0
+        _diagnostics.value = _diagnostics.value.copy(
+            bannerState = "LOADED",
+            lastBannerResult = "LOADED",
+            lastBannerError = null,
+            nextBannerRetryEpochMs = 0L
+        )
+        Log.i(TAG, "Unity banner loaded successfully (mode=${modeLabel()}).")
+    }
+
+    fun onBannerShown() {
+        _diagnostics.value = _diagnostics.value.copy(
+            bannerState = "SHOWN",
+            lastBannerResult = "SHOWN"
+        )
+        Log.d(TAG, "Unity banner shown.")
+    }
+
+    fun onBannerLoadFailed(errorCode: String, errorMessage: String?) {
+        bannerInFlight.set(false)
+        bannerLoaded = false
+        consecutiveBannerFailures += 1
+        val normalizedCode = errorCode.ifBlank { "UNKNOWN" }.uppercase()
+        val detail = "$normalizedCode: ${errorMessage?.takeIf { it.isNotBlank() } ?: "no detail"}"
+        val now = System.currentTimeMillis()
+        val delayMs = BannerRetryPolicy.nextAutoRetryDelayMs(consecutiveBannerFailures, normalizedCode)
+        val nextRetry = if (delayMs != null) now + delayMs else 0L
+        val current = _diagnostics.value
+        val noFillInc = if (normalizedCode == "NO_FILL") 1 else 0
+        val nextState = when {
+            normalizedCode == "NO_FILL" && nextRetry > 0L -> "NO FILL (RETRY IN ${delayMs!! / 1000}s)"
+            normalizedCode == "NO_FILL" -> "NO FILL"
+            nextRetry > 0L -> "FAILED (RETRY IN ${delayMs!! / 1000}s)"
+            else -> "FAILED"
+        }
+        _diagnostics.value = current.copy(
+            bannerState = nextState,
+            lastBannerResult = normalizedCode,
+            lastBannerError = detail,
+            bannerNoFillCount = current.bannerNoFillCount + noFillInc,
+            nextBannerRetryEpochMs = nextRetry
+        )
+        Log.w(
+            TAG,
+            "Unity banner failed mode=${modeLabel()} $detail consecutiveFailures=$consecutiveBannerFailures " +
+                "nextRetryInMs=${delayMs ?: -1}"
+        )
+    }
+
+    fun onBannerViewDisposed() {
+        // Keep attempt history/diagnostics & cooldown so rapid tab switches never spam requests
+        bannerInFlight.set(false)
+        bannerLoaded = false
+    }
+
+    /**
+     * Triggers a safe manual retry of the Unity banner (from SystemScreen diagnostics).
+     * Respects a short cooldown and resets auto-retry count on manual retry.
+     */
+    fun requestBannerRetry(manual: Boolean = true) {
+        if (!BackendConfig.isUnityGameIdConfigured()) {
+            initializeIfConfigured()
+            return
+        }
+        if (!_initialized.value || !UnityAds.isInitialized) {
+            initializeIfConfigured()
+            return
+        }
+        val now = System.currentTimeMillis()
+        val diag = _diagnostics.value
+        if (manual && diag.lastBannerAttemptEpochMs > 0L &&
+            (now - diag.lastBannerAttemptEpochMs) < BannerRetryPolicy.MANUAL_RETRY_COOLDOWN_MS
+        ) {
+            val waitSec = ((BannerRetryPolicy.MANUAL_RETRY_COOLDOWN_MS - (now - diag.lastBannerAttemptEpochMs)) / 1000L)
+                .coerceAtLeast(1L)
+            _diagnostics.value = diag.copy(bannerState = "COOLDOWN (${waitSec}s)")
+            return
+        }
+        if (manual) {
+            consecutiveBannerFailures = 0
+            bannerLoaded = false
+        }
+        _diagnostics.value = _diagnostics.value.copy(nextBannerRetryEpochMs = 0L)
+        _bannerRetryNonce.value += 1
     }
 
     fun preloadRewarded() {
@@ -346,10 +589,6 @@ class UnityAdsManager(private val appContext: Context) {
         }
     }
 
-    internal fun updateBannerDiagnostic(state: String, error: String? = null) {
-        _diagnostics.value = _diagnostics.value.copy(bannerState = state, lastBannerError = error)
-    }
-
     companion object {
         const val TAG = "KangleiSanaUnityAds"
     }
@@ -357,8 +596,10 @@ class UnityAdsManager(private val appContext: Context) {
 
 /**
  * Unity Banner Ad container used strictly on Home and Saved Videos screens.
- * Waits for UnityAds initialization before calling BannerView.load(), logs every callback,
- * handles NO_FILL cleanly, and destroys BannerView on dispose to avoid duplicates/leaks.
+ * - Waits for UnityAds initialization before issuing BannerView.load().
+ * - Reuses a single BannerView instance across retries (no duplicates, no premature destroy).
+ * - Uses exponential backoff on NO_FILL / transient failures (30s -> 60s -> 120s, max 3 auto retries).
+ * - Keeps the UI clean when no banner is filled; never shows fake ads.
  */
 @Composable
 fun UnityBannerSlot(
@@ -372,6 +613,8 @@ fun UnityBannerSlot(
     val activity = context as? Activity
     val configured = BackendConfig.isUnityGameIdConfigured() && BackendConfig.isUnityBannerConfigured()
     val initialized by adsManager.initialized.collectAsStateWithLifecycle()
+    val retryNonce by adsManager.bannerRetryNonce.collectAsStateWithLifecycle()
+    val diagnostics by adsManager.diagnostics.collectAsStateWithLifecycle()
 
     LaunchedEffect(configured, initialized) {
         if (configured && !initialized) {
@@ -406,28 +649,22 @@ fun UnityBannerSlot(
         return
     }
 
-    var adLoaded by remember { mutableStateOf(false) }
-    var adFailed by remember { mutableStateOf(false) }
+    var adLoaded by remember(activity, BackendConfig.unityBannerAdUnitId) { mutableStateOf(false) }
 
-    val bannerView = remember(activity, BackendConfig.unityBannerAdUnitId, initialized) {
-        adsManager.updateBannerDiagnostic("LOADING")
-        Log.d(UnityAdsManager.TAG, "Creating & loading Unity BannerView (320x50)...")
+    val bannerView = remember(activity, BackendConfig.unityBannerAdUnitId) {
         BannerView(
             activity,
             BackendConfig.unityBannerAdUnitId,
-            UnityBannerSize(320, 50)
+            UnityBannerSize(BannerRetryPolicy.BANNER_WIDTH, BannerRetryPolicy.BANNER_HEIGHT)
         ).apply {
             listener = object : BannerView.IListener {
                 override fun onBannerLoaded(bannerAdView: BannerView?) {
                     adLoaded = true
-                    adFailed = false
-                    adsManager.updateBannerDiagnostic("LOADED")
-                    Log.i(UnityAdsManager.TAG, "Unity banner loaded successfully.")
+                    adsManager.onBannerLoadSucceeded()
                 }
 
                 override fun onBannerShown(bannerAdView: BannerView?) {
-                    adsManager.updateBannerDiagnostic("SHOWN")
-                    Log.d(UnityAdsManager.TAG, "Unity banner shown.")
+                    adsManager.onBannerShown()
                 }
 
                 override fun onBannerClick(bannerAdView: BannerView?) {
@@ -439,34 +676,61 @@ fun UnityBannerSlot(
                     errorInfo: BannerErrorInfo?
                 ) {
                     adLoaded = false
-                    adFailed = true
-                    val code = errorInfo?.errorCode?.name ?: "UNKNOWN"
-                    val detail = "$code: ${errorInfo?.errorMessage ?: "no detail"}"
-                    adsManager.updateBannerDiagnostic(
-                        state = if (code == "NO_FILL") "NO FILL" else "FAILED",
-                        error = detail
+                    adsManager.onBannerLoadFailed(
+                        errorCode = errorInfo?.errorCode?.name ?: "UNKNOWN",
+                        errorMessage = errorInfo?.errorMessage
                     )
-                    Log.w(UnityAdsManager.TAG, "Unity banner failed to load: $detail")
                 }
 
                 override fun onBannerLeftApplication(bannerAdView: BannerView?) = Unit
             }
-            load()
+        }
+    }
+
+    // Issue initial load or safe retry when retryNonce increments
+    LaunchedEffect(bannerView, retryNonce) {
+        val isManual = retryNonce > 0
+        if (adsManager.beginBannerLoadAttempt(manual = isManual)) {
+            runCatching { bannerView.load() }.onFailure { t ->
+                adsManager.onBannerLoadFailed(
+                    errorCode = t.javaClass.simpleName,
+                    errorMessage = t.message
+                )
+            }
+        }
+    }
+
+    // Schedule bounded exponential backoff auto-retry when policy allows
+    LaunchedEffect(diagnostics.nextBannerRetryEpochMs, adLoaded) {
+        val targetMs = diagnostics.nextBannerRetryEpochMs
+        if (!adLoaded && targetMs > 0L) {
+            val waitMs = (targetMs - System.currentTimeMillis()).coerceAtLeast(1_000L)
+            delay(waitMs)
+            if (adsManager.beginBannerLoadAttempt(manual = false)) {
+                runCatching { bannerView.load() }.onFailure { t ->
+                    adsManager.onBannerLoadFailed(
+                        errorCode = t.javaClass.simpleName,
+                        errorMessage = t.message
+                    )
+                }
+            }
         }
     }
 
     DisposableEffect(bannerView) {
         onDispose {
+            adsManager.onBannerViewDisposed()
             runCatching { bannerView.destroy() }
         }
     }
 
-    if (adFailed) return
+    // Keep UI clean (no fake banner / empty border) when Unity has no filled ad
+    if (!adLoaded) return
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(if (adLoaded) 54.dp else 50.dp)
+            .height(54.dp)
             .background(PureBlack)
             .border(1.dp, CrimsonDeep)
             .testTag("unity_banner_active"),

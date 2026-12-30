@@ -8,8 +8,11 @@ import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,6 +64,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -94,10 +100,40 @@ import com.kanglei.sana.ui.theme.PureBlack
 import kotlinx.coroutines.delay
 import okhttp3.OkHttpClient
 
+internal object FeedGesturePolicy {
+    const val MIN_ZOOM = 1f
+    const val MAX_ZOOM = 4f
+    const val ZOOM_LOCK_THRESHOLD = 1.05f
+
+    /**
+     * Single-finger drags when unzoomed MUST remain unconsumed so VerticalPager handles
+     * smooth vertical swiping between videos. Multi-touch pinch gestures always engage
+     * zoom, and single-finger pan engages only while zoomed past ZOOM_LOCK_THRESHOLD.
+     */
+    fun shouldConsumeTransform(pressedPointerCount: Int, currentZoomScale: Float): Boolean {
+        return pressedPointerCount >= 2 || currentZoomScale > ZOOM_LOCK_THRESHOLD
+    }
+
+    fun clampZoom(scale: Float): Float = scale.coerceIn(MIN_ZOOM, MAX_ZOOM)
+
+    fun clampPan(offset: Offset, scale: Float, containerSize: IntSize): Offset {
+        if (scale <= ZOOM_LOCK_THRESHOLD || containerSize.width <= 0 || containerSize.height <= 0) {
+            return Offset.Zero
+        }
+        val maxX = (containerSize.width * (scale - 1f)) / 2f
+        val maxY = (containerSize.height * (scale - 1f)) / 2f
+        return Offset(
+            x = offset.x.coerceIn(-maxX, maxX),
+            y = offset.y.coerceIn(-maxY, maxY)
+        )
+    }
+}
+
 /**
  * TikTok-style vertical full-screen video feed.
  * - Portrait & landscape support WITHOUT cropping (RESIZE_MODE_FIT).
  * - TextureView surface so pinch-to-zoom (1x..4x) & pan transforms render cleanly inside VerticalPager.
+ * - Single-finger vertical drags pass through unconsumed to VerticalPager when unzoomed.
  * - Clean media OkHttpClient (zero Bearer headers on S3 signed URLs) + MIME sniffing for extensionless objects.
  * - Secret-safe diagnostics + actionable error message + RETRY with forced fresh signed URL.
  * - Exact timestamp & play/pause state restoration after mandatory re-authentication.
@@ -233,6 +269,7 @@ fun FeedScreen(
     var durationMs by remember { mutableLongStateOf(currentVideo.durationMs) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var appliedRestoreToken by remember { mutableStateOf<Long?>(null) }
 
     val latestVideo by rememberUpdatedState(currentVideo)
@@ -449,8 +486,13 @@ fun FeedScreen(
     ) {
         VerticalPager(
             state = pagerState,
-            userScrollEnabled = zoomScale <= 1.05f,
-            modifier = Modifier.fillMaxSize()
+            key = { page -> orderedVideos[page].id },
+            beyondViewportPageCount = 0,
+            userScrollEnabled = zoomScale <= FeedGesturePolicy.ZOOM_LOCK_THRESHOLD,
+            modifier = Modifier
+                .fillMaxSize()
+                .onSizeChanged { containerSize = it }
+                .testTag("feed_pager")
         ) { page ->
             val isCurrentPage = page == pagerState.currentPage
             Box(
@@ -467,7 +509,7 @@ fun FeedScreen(
                             },
                             onDoubleTap = {
                                 if (zoomScale > 1.2f) {
-                                    zoomScale = 1f
+                                    zoomScale = FeedGesturePolicy.MIN_ZOOM
                                     panOffset = Offset.Zero
                                 } else {
                                     zoomScale = 2.2f
@@ -477,13 +519,32 @@ fun FeedScreen(
                     }
                     .pointerInput(isCurrentPage) {
                         if (!isCurrentPage) return@pointerInput
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            val newScale = (zoomScale * zoom).coerceIn(1f, 4f)
-                            zoomScale = newScale
-                            panOffset = if (newScale > 1.05f) {
-                                panOffset + pan
-                            } else {
-                                Offset.Zero
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            do {
+                                val event = awaitPointerEvent()
+                                val pressedCount = event.changes.count { it.pressed }
+                                if (FeedGesturePolicy.shouldConsumeTransform(pressedCount, zoomScale)) {
+                                    val zoomChange = if (pressedCount >= 2) event.calculateZoom() else 1f
+                                    val panChange = event.calculatePan()
+                                    val newScale = FeedGesturePolicy.clampZoom(zoomScale * zoomChange)
+                                    zoomScale = newScale
+                                    panOffset = FeedGesturePolicy.clampPan(
+                                        offset = panOffset + panChange,
+                                        scale = newScale,
+                                        containerSize = containerSize
+                                    )
+                                    event.changes.forEach { change ->
+                                        if (change.positionChanged()) {
+                                            change.consume()
+                                        }
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+                            // Never leave zoom stuck barely above the pager lock threshold
+                            if (zoomScale <= FeedGesturePolicy.ZOOM_LOCK_THRESHOLD) {
+                                zoomScale = FeedGesturePolicy.MIN_ZOOM
+                                panOffset = Offset.Zero
                             }
                         }
                     },
@@ -494,6 +555,9 @@ fun FeedScreen(
                         factory = { ctx ->
                             (LayoutInflater.from(ctx).inflate(R.layout.view_texture_player, null) as PlayerView).apply {
                                 useController = false
+                                isClickable = false
+                                isFocusable = false
+                                setOnTouchListener { _, _ -> false }
                                 resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                                 setBackgroundColor(android.graphics.Color.BLACK)
                                 this.player = player
@@ -501,6 +565,8 @@ fun FeedScreen(
                         },
                         update = { view ->
                             if (view.player !== player) view.player = player
+                            view.isClickable = false
+                            view.isFocusable = false
                             view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                         },
                         onRelease = { view ->
