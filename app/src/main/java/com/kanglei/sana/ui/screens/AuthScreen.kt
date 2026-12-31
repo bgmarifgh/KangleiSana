@@ -30,7 +30,6 @@ import androidx.compose.material.icons.filled.ConfirmationNumber
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayCircle
-import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -265,7 +264,7 @@ fun AuthScreen(
 
                 AuthTab.KEY -> {
                     Text(
-                        text = "Enter an owner-issued secret access key.",
+                        text = "Enter your Secret Key to sign in or restore remaining FREE access.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = CrimsonDeep,
                         modifier = Modifier.fillMaxWidth()
@@ -332,7 +331,7 @@ fun AuthScreen(
                             )
                             Text(
                                 text = if (availableCount > 0) {
-                                    "Worth $availableMins ${if (availableMins == 1) "minute" else "minutes"} of temporary access. Each completed rewarded ad earns 1 ticket."
+                                    "Worth $availableMins ${if (availableMins == 1) "minute" else "minutes"} of temporary access."
                                 } else {
                                     stringResource(R.string.free_no_tickets_message)
                                 },
@@ -350,7 +349,7 @@ fun AuthScreen(
                                     .padding(10.dp)
                             ) {
                                 Text(
-                                    text = "Active ticket time: ${AccessTimerClock.formatCountdown(tempAccessRemainingMs)} (re-authentication required)",
+                                    text = "Remaining access: ${AccessTimerClock.formatCountdown(tempAccessRemainingMs)}",
                                     fontFamily = MonoFontFamily,
                                     fontSize = 10.sp,
                                     color = CrimsonDeep,
@@ -586,32 +585,7 @@ fun AuthScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = CrimsonDeep
                     )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "MISSING: ${configReadiness.missingItems.joinToString(" | ")}",
-                        fontFamily = MonoFontFamily,
-                        fontSize = 10.sp,
-                        color = CrimsonDeep
-                    )
                 }
-            }
-
-            Spacer(Modifier.height(18.dp))
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Shield,
-                    contentDescription = stringResource(R.string.cd_shield),
-                    tint = CrimsonDeep
-                )
-                Text(
-                    text = if (flagSecureActive) "FLAG_SECURE ACTIVE" else "FLAG_SECURE INACTIVE",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = CrimsonDeep
-                )
             }
         }
     }

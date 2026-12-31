@@ -117,6 +117,14 @@ const REWARD_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_ks_ticket_batches_device ON ks_ticket_batches(device_id_hash, status)`,
   `CREATE INDEX IF NOT EXISTS idx_ks_access_tickets_user ON ks_access_tickets(user_id, status)`,
   `CREATE INDEX IF NOT EXISTS idx_ks_access_tickets_device ON ks_access_tickets(device_id_hash, status)`,
+  `CREATE TABLE IF NOT EXISTS ks_free_access_profiles (
+      user_id UUID PRIMARY KEY REFERENCES ks_users(id) ON DELETE CASCADE,
+      device_id_hash TEXT NOT NULL UNIQUE,
+      key_issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      access_expires_at TIMESTAMPTZ NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ks_free_access_device ON ks_free_access_profiles(device_id_hash)`,
 ];
 
 /**
@@ -128,12 +136,14 @@ export async function ensureRewardTicketSchema(dbQuery: DbQueryFn): Promise<void
     batches: string | null;
     completions: string | null;
     tickets: string | null;
+    free_profiles: string | null;
     has_redeemed_session: boolean;
   }>(
     `SELECT
        to_regclass('public.ks_ticket_batches')::text AS batches,
        to_regclass('public.ks_reward_completions')::text AS completions,
        to_regclass('public.ks_access_tickets')::text AS tickets,
+       to_regclass('public.ks_free_access_profiles')::text AS free_profiles,
        EXISTS (
          SELECT 1
            FROM information_schema.columns
@@ -143,7 +153,7 @@ export async function ensureRewardTicketSchema(dbQuery: DbQueryFn): Promise<void
        ) AS has_redeemed_session`
   );
   const row = probe.rows[0];
-  if (row?.batches && row?.completions && row?.tickets && row?.has_redeemed_session) {
+  if (row?.batches && row?.completions && row?.tickets && row?.free_profiles && row?.has_redeemed_session) {
     return;
   }
   for (const stmt of REWARD_SCHEMA_STATEMENTS) {

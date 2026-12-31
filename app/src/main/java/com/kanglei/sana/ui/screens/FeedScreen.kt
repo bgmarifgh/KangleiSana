@@ -152,6 +152,7 @@ fun FeedScreen(
     watchedIds: Set<String>,
     savingProgress: Map<String, Float>,
     shuffleMode: Boolean,
+    isAdmin: Boolean = false,
     controls: BackendControlsEntity,
     mediaOkHttpClient: OkHttpClient,
     cryptoManager: KeystoreCryptoManager,
@@ -847,8 +848,13 @@ fun FeedScreen(
             }
 
             Spacer(Modifier.height(2.dp))
+            val feedMeta = buildList {
+                if (isAdmin && currentVideo.storageProject.isNotBlank()) add(currentVideo.storageProject)
+                add(if (currentVideo.width > currentVideo.height) "LANDSCAPE" else "PORTRAIT")
+                add(if (shuffleMode) "SHUFFLE" else "SEQUENTIAL")
+            }.joinToString(" · ")
             Text(
-                text = "${currentVideo.storageProject} · ${if (currentVideo.width > currentVideo.height) "LANDSCAPE" else "PORTRAIT"} · ${if (shuffleMode) "SHUFFLE" else "SEQUENTIAL"}",
+                text = feedMeta,
                 fontFamily = MonoFontFamily,
                 fontSize = 10.sp,
                 color = CrimsonDeep

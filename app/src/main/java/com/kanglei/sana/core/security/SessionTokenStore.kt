@@ -19,7 +19,9 @@ data class StoredSession(
     val username: String,
     val role: String,
     val isActive: Boolean,
-    val expiresAtEpochMs: Long
+    val expiresAtEpochMs: Long,
+    val isTemporaryTicketSession: Boolean = false,
+    val serverTimeEpochMs: Long = 0L
 ) {
     val isAdmin: Boolean
         get() = role.equals("ADMIN", ignoreCase = true)
@@ -49,6 +51,7 @@ class SessionTokenStore(
             put("role", session.role)
             put("isActive", session.isActive)
             put("expiresAtEpochMs", session.expiresAtEpochMs)
+            put("isTemporaryTicketSession", session.isTemporaryTicketSession)
         }.toString().toByteArray(StandardCharsets.UTF_8)
 
         val wrapped = cryptoManager.encryptSmallPayload(json, SESSION_AAD)
@@ -73,7 +76,8 @@ class SessionTokenStore(
                     username = obj.getString("username"),
                     role = obj.optString("role", "USER"),
                     isActive = obj.optBoolean("isActive", true),
-                    expiresAtEpochMs = obj.getLong("expiresAtEpochMs")
+                    expiresAtEpochMs = obj.getLong("expiresAtEpochMs"),
+                    isTemporaryTicketSession = obj.optBoolean("isTemporaryTicketSession", false)
                 )
             }.getOrNull()
         }.first()

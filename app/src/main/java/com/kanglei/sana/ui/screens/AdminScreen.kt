@@ -159,6 +159,14 @@ fun AdminScreen(
                             color = CrimsonDeep
                         )
                     }
+                    overview.storage.forEach { st ->
+                        Text(
+                            text = "${st.project} · ${if (st.configured) "OK" else "MISSING"} · ${st.region.ifBlank { "default" }}",
+                            fontFamily = MonoFontFamily,
+                            fontSize = 10.sp,
+                            color = CrimsonDeep
+                        )
+                    }
                 }
             }
         }

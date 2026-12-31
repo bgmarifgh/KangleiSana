@@ -499,7 +499,7 @@ fun OverlayPlayerScreen(
                 )
                 Spacer(Modifier.width(8.dp))
                 StateChip(
-                    label = if (playback.isOfflineEncrypted) "AES-GCM OFFLINE" else "STREAM",
+                    label = if (playback.isOfflineEncrypted) "OFFLINE" else "STREAM",
                     filled = playback.isOfflineEncrypted
                 )
             }

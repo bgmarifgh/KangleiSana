@@ -189,19 +189,24 @@ function generateTicketCode(): string {
   return `KS-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}`;
 }
 
+function generateFreeSecretKey(): string {
+  const raw = crypto.randomBytes(10).toString("hex").toUpperCase();
+  return `KSK-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}-${raw.slice(16, 20)}`;
+}
+
 function maskTicketCode(code: string): string {
   const tail = code.replace(/[^A-Z0-9]/g, "").slice(-4);
   return `KS-****-****-${tail}`;
 }
 
-function mapVideoRow(r: Record<string, unknown>) {
+function mapVideoRow(r: Record<string, unknown>, includeStorageDetails = false) {
   const objectKey = String(r.object_key);
   const inferredMime = inferMediaMimeType(objectKey, r.content_type ? String(r.content_type) : null);
   return {
     id: String(r.id),
     title: String(r.title),
-    storageProject: String(r.storage_project),
-    bucketName: String(r.bucket_name),
+    storageProject: includeStorageDetails ? String(r.storage_project) : "",
+    bucketName: includeStorageDetails ? String(r.bucket_name) : "",
     objectKey,
     durationMs: Number(r.duration_ms ?? 0),
     sizeBytes: Number(r.size_bytes ?? 0),
@@ -295,6 +300,23 @@ export function createApp(deps: AppDependencies = {}): Express {
     };
   }
 
+  function sanitizeControlsForRole(
+    controls: Awaited<ReturnType<typeof getControls>>,
+    isAdmin: boolean
+  ) {
+    if (isAdmin) {
+      return controls;
+    }
+    return {
+      appAccessEnabled: controls.appAccessEnabled,
+      streamingEnabled: controls.streamingEnabled,
+      offlineSaveEnabled: controls.offlineSaveEnabled,
+      bannerAdsEnabled: controls.bannerAdsEnabled,
+      rewardedAdsEnabled: controls.rewardedAdsEnabled,
+      requireRewardForOfflineSave: controls.requireRewardForOfflineSave,
+    };
+  }
+
   async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
     try {
       const header = req.headers.authorization || "";
@@ -377,28 +399,23 @@ export function createApp(deps: AppDependencies = {}): Express {
     };
   }
 
-  // ---------------- HEALTH (booleans only, never exposes secrets) ----------------
+  // ---------------- HEALTH (minimal readiness only; internal storage & secrets stay admin-only) ----------------
   app.get("/health", (_req, res) => {
     res.json({
+      ok: true,
       service: "KangleiSana BGMCloud API",
-      region: STORAGE_REGION,
       databaseConfigured: isDatabaseConfigured(env),
-      apiSecretConfigured: Boolean(env.BGMCLOUD_API_SECRET?.trim()),
-      authSessionSecretConfigured: Boolean(env.AUTH_SESSION_SECRET?.trim()),
-      adminBootstrapConfigured: Boolean(env.ADMIN_BOOTSTRAP_CODE?.trim()),
-      storage: storage.getStorageStatus(),
+      serverTimeEpochMs: Date.now(),
     });
   });
 
-  // Public client configuration (no secrets, no email requirement, never invents contact details)
+  // Public client configuration (no admin flags, no reward conversion packages, no secrets)
   app.get("/v1/public/config", (_req, res) => {
     const contactDestination = sanitizeOwnerContactDestination(env.OWNER_CONTACT_URL);
     res.json({
       ownerContactAvailable: contactDestination !== null,
       ownerContactDestination: contactDestination,
-      unityS2sVerificationEnabled: Boolean(env.UNITY_S2S_SECRET?.trim()),
       serverTimeEpochMs: Date.now(),
-      freeAccessPackages: Object.values(FREE_ACCESS_PACKAGES),
     });
   });
 
@@ -438,16 +455,16 @@ export function createApp(deps: AppDependencies = {}): Express {
     };
   }
 
-  async function issueTemporarySession(
+  async function issueSessionAtExpiry(
     user: { id: string; username: string; role: string; is_active: boolean },
-    durationMinutes: number,
+    expiresAt: Date,
+    isTemporaryTicketSession: boolean,
     q: DbQueryFn = dbQuery
   ) {
     const sessionId = crypto.randomUUID();
     const accessToken = crypto.randomBytes(32).toString("base64url");
     const refreshToken = crypto.randomBytes(32).toString("base64url");
     const nowMs = Date.now();
-    const expiresAt = new Date(nowMs + durationMinutes * 60 * 1000);
     await q(
       `INSERT INTO ks_sessions (id, user_id, token_hash, refresh_hash, revoked, expires_at)
        VALUES ($1, $2, $3, $4, FALSE, $5)`,
@@ -463,7 +480,93 @@ export function createApp(deps: AppDependencies = {}): Express {
       isActive: user.is_active,
       expiresAtEpochMs: expiresAt.getTime(),
       serverTimeEpochMs: nowMs,
-      isTemporaryTicketSession: true,
+      isTemporaryTicketSession,
+    };
+  }
+
+  async function issueTemporarySession(
+    user: { id: string; username: string; role: string; is_active: boolean },
+    durationMinutes: number,
+    q: DbQueryFn = dbQuery
+  ) {
+    const expiresAt = new Date(Date.now() + durationMinutes * 60 * 1000);
+    return issueSessionAtExpiry(user, expiresAt, true, q);
+  }
+
+  async function syncGuestFreeAccessProfileOnRedeem(
+    sessionUser: { id: string; username: string; role: string; is_active: boolean },
+    deviceHash: string,
+    addedMinutes: number,
+    q: DbQueryFn
+  ): Promise<{
+    expiresAt: Date;
+    issuedSecretKey: string | null;
+    secretKeyIssuedNow: boolean;
+    hasExistingSecretKey: boolean;
+  }> {
+    const nowMs = Date.now();
+    const isGuest = isGuestUsername(sessionUser.username);
+    if (!isGuest) {
+      return {
+        expiresAt: new Date(nowMs + addedMinutes * 60 * 1000),
+        issuedSecretKey: null,
+        secretKeyIssuedNow: false,
+        hasExistingSecretKey: false,
+      };
+    }
+
+    const existingProfileRes = await q<{ user_id: string; access_expires_at: Date | string }>(
+      "SELECT user_id, access_expires_at FROM ks_free_access_profiles WHERE user_id = $1 FOR UPDATE",
+      [sessionUser.id]
+    );
+    const existingProfile = existingProfileRes.rows[0];
+    if (existingProfile) {
+      const prevExpiresMs = new Date(existingProfile.access_expires_at).getTime();
+      const baseMs = Number.isFinite(prevExpiresMs) ? Math.max(nowMs, prevExpiresMs) : nowMs;
+      const extendedExpiresAt = new Date(baseMs + addedMinutes * 60 * 1000);
+      await q(
+        "UPDATE ks_free_access_profiles SET access_expires_at = $2, updated_at = NOW() WHERE user_id = $1",
+        [sessionUser.id, extendedExpiresAt]
+      );
+      return {
+        expiresAt: extendedExpiresAt,
+        issuedSecretKey: null,
+        secretKeyIssuedNow: false,
+        hasExistingSecretKey: true,
+      };
+    }
+
+    const newExpiresAt = new Date(nowMs + addedMinutes * 60 * 1000);
+    const existingCodeRes = await q<{ id: string }>(
+      "SELECT id FROM ks_access_codes WHERE user_id = $1 AND is_active = TRUE LIMIT 1",
+      [sessionUser.id]
+    );
+    let issuedSecretKey: string | null = null;
+    let secretKeyIssuedNow = false;
+    if (!existingCodeRes.rows[0]) {
+      issuedSecretKey = generateFreeSecretKey();
+      secretKeyIssuedNow = true;
+      await q(
+        `INSERT INTO ks_access_codes (id, code_hash, user_id, is_active, expires_at)
+         VALUES ($1, $2, $3, TRUE, NULL)`,
+        [crypto.randomUUID(), sha256Hex(issuedSecretKey), sessionUser.id]
+      );
+    }
+
+    await q(
+      `INSERT INTO ks_free_access_profiles (user_id, device_id_hash, access_expires_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (user_id) DO UPDATE
+         SET access_expires_at = GREATEST(ks_free_access_profiles.access_expires_at, EXCLUDED.access_expires_at),
+             updated_at = NOW()`,
+      [sessionUser.id, deviceHash, newExpiresAt]
+    );
+
+    return {
+      expiresAt: newExpiresAt,
+      issuedSecretKey,
+      secretKeyIssuedNow,
+      hasExistingSecretKey: true,
     };
   }
 
@@ -752,36 +855,59 @@ export function createApp(deps: AppDependencies = {}): Express {
 
   app.post("/v1/auth/secret-code", async (req, res) => {
     try {
-      const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
-      if (!code || code.length > 256) {
+      await ensureTicketSchema();
+      const code = typeof req.body?.code === "string" ? req.body.code.trim().toUpperCase() : "";
+      const rawCode = typeof req.body?.code === "string" ? req.body.code.trim() : "";
+      if (!rawCode || rawCode.length > 256) {
         res.status(400).json({ error: "Access code required" });
         return;
       }
-      const codeHash = sha256Hex(code);
+      const normalizedHash = sha256Hex(code);
+      const rawHash = sha256Hex(rawCode);
       const result = await dbQuery<{
         id: string;
         username: string;
         role: string;
         is_active: boolean;
+        free_profile_user_id: string | null;
+        free_access_expires_at: Date | string | null;
       }>(
-        `SELECT u.id, u.username, u.role, u.is_active
+        `SELECT u.id, u.username, u.role, u.is_active,
+                p.user_id AS free_profile_user_id,
+                p.access_expires_at AS free_access_expires_at
            FROM ks_access_codes c
            JOIN ks_users u ON u.id = c.user_id
-          WHERE c.code_hash = $1
+           LEFT JOIN ks_free_access_profiles p ON p.user_id = u.id
+          WHERE c.code_hash = ANY($1::text[])
             AND c.is_active = TRUE
             AND (c.expires_at IS NULL OR c.expires_at > NOW())
             AND u.is_active = TRUE
           LIMIT 1`,
-        [codeHash]
+        [normalizedHash === rawHash ? [rawHash] : [rawHash, normalizedHash]]
       );
       const user = result.rows[0];
       if (!user) {
-        res.status(401).json({ error: "Invalid or expired secret code" });
+        res.status(401).json({ error: "Invalid or expired secret key", code: "INVALID_SECRET_KEY" });
         return;
       }
       const controls = await getControls();
       if (!controls.appAccessEnabled && user.role !== "ADMIN") {
         res.status(423).json({ error: "Application access disabled by administrator" });
+        return;
+      }
+      if (user.free_profile_user_id || isGuestUsername(user.username)) {
+        const expiresAtMs = user.free_access_expires_at
+          ? new Date(user.free_access_expires_at).getTime()
+          : 0;
+        if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
+          res.status(403).json({
+            error: "Your FREE temporary access has expired. Watch ads and redeem new tickets to continue.",
+            code: "FREE_ACCESS_EXPIRED",
+          });
+          return;
+        }
+        const sessionPayload = await issueSessionAtExpiry(user, new Date(expiresAtMs), true);
+        res.json(sessionPayload);
         return;
       }
       res.json(await issueSession(user));
@@ -793,6 +919,7 @@ export function createApp(deps: AppDependencies = {}): Express {
 
   app.post("/v1/auth/refresh", async (req, res) => {
     try {
+      await ensureTicketSchema();
       const refreshToken = typeof req.body?.refreshToken === "string" ? req.body.refreshToken.trim() : "";
       if (!refreshToken || refreshToken.length > 256) {
         res.status(400).json({ error: "Refresh token required" });
@@ -804,10 +931,14 @@ export function createApp(deps: AppDependencies = {}): Express {
         username: string;
         role: string;
         is_active: boolean;
+        expires_at: Date | string;
+        free_profile_user_id: string | null;
       }>(
-        `SELECT s.id AS session_id, u.id AS user_id, u.username, u.role, u.is_active
+        `SELECT s.id AS session_id, u.id AS user_id, u.username, u.role, u.is_active,
+                s.expires_at, p.user_id AS free_profile_user_id
            FROM ks_sessions s
            JOIN ks_users u ON u.id = s.user_id
+           LEFT JOIN ks_free_access_profiles p ON p.user_id = u.id
           WHERE s.refresh_hash = $1
             AND s.revoked = FALSE
             AND s.expires_at > NOW()
@@ -826,6 +957,21 @@ export function createApp(deps: AppDependencies = {}): Express {
         return;
       }
       await dbQuery("UPDATE ks_sessions SET revoked = TRUE WHERE id = $1", [row.session_id]);
+      if (row.free_profile_user_id || isGuestUsername(row.username)) {
+        res.json(
+          await issueSessionAtExpiry(
+            {
+              id: row.user_id,
+              username: row.username,
+              role: row.role,
+              is_active: row.is_active,
+            },
+            new Date(row.expires_at),
+            true
+          )
+        );
+        return;
+      }
       res.json(
         await issueSession({
           id: row.user_id,
@@ -847,10 +993,15 @@ export function createApp(deps: AppDependencies = {}): Express {
 
   app.get("/v1/session/me", requireAuth, async (req: AuthedRequest, res) => {
     await ensureTicketSchema();
+    const isAdmin = req.auth!.role === "ADMIN";
     const controls = await getControls();
     const ticketRes = await dbQuery<{ id: string; user_id: string | null }>(
       "SELECT id, user_id FROM ks_access_tickets WHERE redeemed_session_id = $1 AND status = 'REDEEMED'",
       [req.auth!.sessionId]
+    );
+    const freeProfileRes = await dbQuery<{ user_id: string }>(
+      "SELECT user_id FROM ks_free_access_profiles WHERE user_id = $1 LIMIT 1",
+      [req.auth!.userId]
     );
     const sessionTickets = ticketRes.rows;
     let registrationUnlocked = false;
@@ -881,14 +1032,19 @@ export function createApp(deps: AppDependencies = {}): Express {
       isActive: req.auth!.isActive,
       revoked: false,
       expiresAtEpochMs: req.auth!.expiresAtMs,
-      isTemporaryTicketSession: sessionTickets.length > 0,
+      serverTimeEpochMs: Date.now(),
+      isTemporaryTicketSession:
+        sessionTickets.length > 0 ||
+        Boolean(freeProfileRes.rows[0]) ||
+        isGuestUsername(req.auth!.username),
       registrationUnlocked,
-      controls,
+      controls: sanitizeControlsForRole(controls, isAdmin),
     });
   });
 
-  app.get("/v1/config/controls", requireAuth, async (_req, res) => {
-    res.json(await getControls());
+  app.get("/v1/config/controls", requireAuth, async (req: AuthedRequest, res) => {
+    const controls = await getControls();
+    res.json(sanitizeControlsForRole(controls, req.auth!.role === "ADMIN"));
   });
 
   // ---------------- CATALOGUE & METADATA ----------------
@@ -899,6 +1055,11 @@ export function createApp(deps: AppDependencies = {}): Express {
       res.status(400).json({ error: "Invalid storage project filter" });
       return;
     }
+    const isAdmin = req.auth!.role === "ADMIN";
+    if (bucket && !isAdmin) {
+      res.status(403).json({ error: "Administrator role required" });
+      return;
+    }
     const page = parsePositiveInt(typeof req.query.page === "string" ? req.query.page : undefined, 1, 1, 10000);
     const pageSize = parsePositiveInt(
       typeof req.query.pageSize === "string" ? req.query.pageSize : undefined,
@@ -907,7 +1068,6 @@ export function createApp(deps: AppDependencies = {}): Express {
       200
     );
     const offset = (page - 1) * pageSize;
-    const isAdmin = req.auth!.role === "ADMIN";
 
     const where: string[] = [];
     const params: unknown[] = [];
@@ -922,12 +1082,14 @@ export function createApp(deps: AppDependencies = {}): Express {
     }
     const whereClause = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
-    const counts = await dbQuery<{ verified: string; unavailable: string }>(
-      `SELECT
-         COUNT(*) FILTER (WHERE available = TRUE)::text AS verified,
-         COUNT(*) FILTER (WHERE available = FALSE)::text AS unavailable
-       FROM ks_videos`
-    );
+    const counts = isAdmin
+      ? await dbQuery<{ verified: string; unavailable: string }>(
+          `SELECT
+             COUNT(*) FILTER (WHERE available = TRUE)::text AS verified,
+             COUNT(*) FILTER (WHERE available = FALSE)::text AS unavailable
+           FROM ks_videos`
+        )
+      : null;
     params.push(pageSize, offset);
     const rows = await dbQuery(
       `SELECT id, title, storage_project, bucket_name, object_key, duration_ms, size_bytes,
@@ -940,11 +1102,11 @@ export function createApp(deps: AppDependencies = {}): Express {
     );
 
     res.json({
-      totalVerified: Number(counts.rows[0]?.verified ?? 0),
-      totalUnavailable: Number(counts.rows[0]?.unavailable ?? 0),
+      totalVerified: isAdmin ? Number(counts?.rows[0]?.verified ?? 0) : 0,
+      totalUnavailable: isAdmin ? Number(counts?.rows[0]?.unavailable ?? 0) : 0,
       page,
       pageSize,
-      items: rows.rows.map((r) => mapVideoRow(r)),
+      items: rows.rows.map((r) => mapVideoRow(r, isAdmin)),
     });
   });
 
@@ -954,6 +1116,7 @@ export function createApp(deps: AppDependencies = {}): Express {
       res.status(400).json({ error: "Invalid videoId" });
       return;
     }
+    const isAdmin = req.auth!.role === "ADMIN";
     const result = await dbQuery(
       `SELECT id, title, storage_project, bucket_name, object_key, duration_ms, size_bytes,
               width, height, visible, available, sha256
@@ -963,11 +1126,11 @@ export function createApp(deps: AppDependencies = {}): Express {
       [videoId]
     );
     const row = result.rows[0];
-    if (!row || (!row.visible && req.auth!.role !== "ADMIN")) {
+    if (!row || (!row.visible && !isAdmin)) {
       res.status(404).json({ error: "Video not found" });
       return;
     }
-    res.json(mapVideoRow(row));
+    res.json(mapVideoRow(row, isAdmin));
   });
 
   // ---------------- STREAMING (presigned GET, never downloads automatically) ----------------
@@ -1066,10 +1229,11 @@ export function createApp(deps: AppDependencies = {}): Express {
         })
       );
 
+      const isAdmin = req.auth!.role === "ADMIN";
       res.json({
         videoId: String(video.id),
         signedUrl,
-        storageProject: project,
+        storageProject: isAdmin ? project : "",
         expiresAtEpochMs: nowMs + streamTtlSec * 1000,
         serverTimeEpochMs: nowMs,
         contentType,
@@ -1077,6 +1241,7 @@ export function createApp(deps: AppDependencies = {}): Express {
         sizeBytes: headSizeBytes,
       });
     } catch (err) {
+      const isAdmin = req.auth!.role === "ADMIN";
       if (err instanceof StorageAccessError) {
         console.error(
           JSON.stringify({
@@ -1090,13 +1255,26 @@ export function createApp(deps: AppDependencies = {}): Express {
             bucketMismatch: err.diagnostic.bucketMismatch,
           })
         );
-        res.status(err.clientStatus).json({
-          error: err.message,
-          code: err.errorCode,
-          storageProject: project,
-          httpStatus: err.diagnostic.httpStatus,
-          storageErrorCode: err.diagnostic.storageErrorCode,
-        });
+        if (isAdmin) {
+          res.status(err.clientStatus).json({
+            error: err.message,
+            code: err.errorCode,
+            storageProject: project,
+            httpStatus: err.diagnostic.httpStatus,
+            storageErrorCode: err.diagnostic.storageErrorCode,
+          });
+        } else {
+          res.status(err.clientStatus).json({
+            error:
+              err.errorCode === "ARCHIVE_OBJECT_NOT_FOUND"
+                ? "Requested video is currently unavailable."
+                : "Video playback is temporarily unavailable. Please try again.",
+            code:
+              err.errorCode === "ARCHIVE_OBJECT_NOT_FOUND"
+                ? "ARCHIVE_OBJECT_NOT_FOUND"
+                : "STREAM_UNAVAILABLE",
+          });
+        }
         return;
       }
       const msg = err instanceof Error ? err.message : "Unable to generate stream URL";
@@ -1114,7 +1292,7 @@ export function createApp(deps: AppDependencies = {}): Express {
       res.status(isKeyError ? 422 : 502).json({
         error: isKeyError ? "Invalid archive object key" : "Unable to prepare video stream URL",
         code: isKeyError ? "INVALID_OBJECT_KEY" : "STREAM_URL_FAILED",
-        storageProject: project,
+        ...(isAdmin ? { storageProject: project } : {}),
       });
     }
   });
@@ -1148,6 +1326,7 @@ export function createApp(deps: AppDependencies = {}): Express {
   });
 
   app.get("/v1/history/watched", requireAuth, async (req: AuthedRequest, res) => {
+    const isAdmin = req.auth!.role === "ADMIN";
     const rows = await dbQuery(
       `SELECT w.video_id, v.title, v.storage_project, v.duration_ms,
               w.progress_ms, w.watch_count, w.last_watched_at
@@ -1161,7 +1340,7 @@ export function createApp(deps: AppDependencies = {}): Express {
       rows.rows.map((r) => ({
         videoId: String(r.video_id),
         title: String(r.title),
-        storageProject: String(r.storage_project),
+        storageProject: isAdmin ? String(r.storage_project) : "",
         durationMs: Number(r.duration_ms ?? 0),
         progressMs: Number(r.progress_ms ?? 0),
         watchCount: Number(r.watch_count ?? 1),
@@ -1239,13 +1418,15 @@ export function createApp(deps: AppDependencies = {}): Express {
          VALUES ($1, $2, $3, $4)`,
         [crypto.randomUUID(), req.auth!.userId, video.id, expiresAt]
       );
+      const isAdmin = req.auth!.role === "ADMIN";
       res.json({
         videoId: String(video.id),
         signedDownloadUrl,
         expiresAtEpochMs: expiresAt.getTime(),
-        storageProject: project,
+        storageProject: isAdmin ? project : "",
       });
     } catch (err) {
+      const isAdmin = req.auth!.role === "ADMIN";
       if (err instanceof StorageAccessError) {
         console.error(
           JSON.stringify({
@@ -1258,13 +1439,20 @@ export function createApp(deps: AppDependencies = {}): Express {
             errorCode: err.errorCode,
           })
         );
-        res.status(err.clientStatus).json({
-          error: err.message,
-          code: err.errorCode,
-          storageProject: project,
-          httpStatus: err.diagnostic.httpStatus,
-          storageErrorCode: err.diagnostic.storageErrorCode,
-        });
+        if (isAdmin) {
+          res.status(err.clientStatus).json({
+            error: err.message,
+            code: err.errorCode,
+            storageProject: project,
+            httpStatus: err.diagnostic.httpStatus,
+            storageErrorCode: err.diagnostic.storageErrorCode,
+          });
+        } else {
+          res.status(err.clientStatus).json({
+            error: "Offline save is temporarily unavailable. Please try again.",
+            code: "OFFLINE_UNAVAILABLE",
+          });
+        }
         return;
       }
       console.error(
@@ -1280,7 +1468,7 @@ export function createApp(deps: AppDependencies = {}): Express {
       res.status(502).json({
         error: "Unable to authorize offline download URL",
         code: "OFFLINE_AUTHORIZE_FAILED",
-        storageProject: project,
+        ...(isAdmin ? { storageProject: project } : {}),
       });
     }
   });
@@ -1639,7 +1827,14 @@ export function createApp(deps: AppDependencies = {}): Express {
         }
 
         stage = "tx_issue_session";
-        const session = await issueTemporarySession(sessionUser, Number(redeemed.rows[0].reward_minutes), txQuery);
+        const rewardMinutes = Number(redeemed.rows[0].reward_minutes);
+        const freeProfile = await syncGuestFreeAccessProfileOnRedeem(
+          sessionUser,
+          deviceHash,
+          rewardMinutes,
+          txQuery
+        );
+        const session = await issueSessionAtExpiry(sessionUser, freeProfile.expiresAt, true, txQuery);
         await txQuery(
           "UPDATE ks_access_tickets SET redeemed_session_id = $1 WHERE id = $2",
           [session.sessionId, ticket.id]
@@ -1650,7 +1845,10 @@ export function createApp(deps: AppDependencies = {}): Express {
           payload: {
             ...session,
             redeemedTicketId: ticket.id,
-            rewardMinutes: Number(redeemed.rows[0].reward_minutes),
+            rewardMinutes,
+            issuedSecretKey: freeProfile.issuedSecretKey,
+            secretKeyIssuedNow: freeProfile.secretKeyIssuedNow,
+            hasExistingSecretKey: freeProfile.hasExistingSecretKey,
           },
         };
       });
@@ -2138,7 +2336,13 @@ export function createApp(deps: AppDependencies = {}): Express {
         }
 
         stage = "tx_issue_session";
-        const session = await issueTemporarySession(sessionUser, totalMinutes, txQuery);
+        const freeProfile = await syncGuestFreeAccessProfileOnRedeem(
+          sessionUser,
+          deviceHash,
+          totalMinutes,
+          txQuery
+        );
+        const session = await issueSessionAtExpiry(sessionUser, freeProfile.expiresAt, true, txQuery);
         await txQuery(
           "UPDATE ks_access_tickets SET redeemed_session_id = $1 WHERE id = ANY($2::uuid[])",
           [session.sessionId, redeemedIds]
@@ -2154,6 +2358,9 @@ export function createApp(deps: AppDependencies = {}): Express {
             redeemedTicketIds: redeemedIds,
             redeemedCount: redeemedIds.length,
             rewardMinutes: totalMinutes,
+            issuedSecretKey: freeProfile.issuedSecretKey,
+            secretKeyIssuedNow: freeProfile.secretKeyIssuedNow,
+            hasExistingSecretKey: freeProfile.hasExistingSecretKey,
             summary: state.summary,
           },
         };
@@ -2251,6 +2458,7 @@ export function createApp(deps: AppDependencies = {}): Express {
       activeUsers: Number(users.rows[0]?.cnt ?? 0),
       activeSessions: Number(sessions.rows[0]?.cnt ?? 0),
       controls,
+      storage: storage.getStorageStatus(),
     });
   });
 
@@ -2370,7 +2578,7 @@ export function createApp(deps: AppDependencies = {}): Express {
       res.status(404).json({ error: "Video not found" });
       return;
     }
-    res.json(mapVideoRow(r));
+    res.json(mapVideoRow(r, true));
   });
 
   app.get("/v1/admin/users", requireAuth, requireAdmin, async (_req, res) => {

@@ -97,7 +97,10 @@ data class RedeemedTicketSession(
     val rewardMinutes: Int,
     val redeemedTicketId: String,
     val redeemedCount: Int = 1,
-    val summary: TicketSummaryDto? = null
+    val summary: TicketSummaryDto? = null,
+    val issuedSecretKey: String? = null,
+    val secretKeyIssuedNow: Boolean = false,
+    val hasExistingSecretKey: Boolean = false
 )
 
 data class ApiDiagnostic(
@@ -242,7 +245,8 @@ class KangleiSanaRepository(
                 username = status.username,
                 role = status.role,
                 isActive = status.isActive,
-                expiresAtEpochMs = status.expiresAtEpochMs
+                expiresAtEpochMs = status.expiresAtEpochMs,
+                isTemporaryTicketSession = status.isTemporaryTicketSession
             )
             sessionStore.save(updated)
             updated
@@ -556,7 +560,9 @@ class KangleiSanaRepository(
                 username = res.username,
                 role = res.role,
                 isActive = res.isActive,
-                expiresAtEpochMs = res.expiresAtEpochMs
+                expiresAtEpochMs = res.expiresAtEpochMs,
+                isTemporaryTicketSession = res.isTemporaryTicketSession,
+                serverTimeEpochMs = res.serverTimeEpochMs
             )
             sessionStore.save(session)
             RedeemedTicketSession(
@@ -565,7 +571,10 @@ class KangleiSanaRepository(
                 rewardMinutes = res.rewardMinutes,
                 redeemedTicketId = res.redeemedTicketId,
                 redeemedCount = res.redeemedCount,
-                summary = res.summary
+                summary = res.summary,
+                issuedSecretKey = res.issuedSecretKey,
+                secretKeyIssuedNow = res.secretKeyIssuedNow,
+                hasExistingSecretKey = res.hasExistingSecretKey
             )
         }
     }
@@ -584,14 +593,19 @@ class KangleiSanaRepository(
                 username = res.username,
                 role = res.role,
                 isActive = res.isActive,
-                expiresAtEpochMs = res.expiresAtEpochMs
+                expiresAtEpochMs = res.expiresAtEpochMs,
+                isTemporaryTicketSession = res.isTemporaryTicketSession,
+                serverTimeEpochMs = res.serverTimeEpochMs
             )
             sessionStore.save(session)
             RedeemedTicketSession(
                 session = session,
                 serverTimeEpochMs = if (res.serverTimeEpochMs > 0L) res.serverTimeEpochMs else System.currentTimeMillis(),
                 rewardMinutes = res.rewardMinutes,
-                redeemedTicketId = res.redeemedTicketId
+                redeemedTicketId = res.redeemedTicketId,
+                issuedSecretKey = res.issuedSecretKey,
+                secretKeyIssuedNow = res.secretKeyIssuedNow,
+                hasExistingSecretKey = res.hasExistingSecretKey
             )
         }
     }
@@ -612,7 +626,9 @@ class KangleiSanaRepository(
             username = res.username,
             role = res.role,
             isActive = res.isActive,
-            expiresAtEpochMs = res.expiresAtEpochMs
+            expiresAtEpochMs = res.expiresAtEpochMs,
+            isTemporaryTicketSession = res.isTemporaryTicketSession,
+            serverTimeEpochMs = res.serverTimeEpochMs
         )
         sessionStore.save(session)
         return session
@@ -640,7 +656,7 @@ class KangleiSanaRepository(
     }
 
     private fun unconfiguredFailure(): RepoResult.Failure = RepoResult.Failure(
-        message = "BGMCloud backend URL is not configured. Set BGMCLOUD_API_BASE_URL in .env / Secrets.",
+        message = "Service is currently unavailable. Please try again later.",
         unconfigured = true
     )
 
@@ -673,16 +689,23 @@ class KangleiSanaRepository(
                     sessionStore.clear()
                     RepoResult.Failure("Session expired or revoked.", requiresReauth = true, diagnostic = diag)
                 }
-                403 -> RepoResult.Failure(backendMsg ?: "Access denied by BGMCloud policy (HTTP 403).", diagnostic = diag)
-                404 -> RepoResult.Failure(backendMsg ?: "Requested item is unavailable (HTTP 404).", diagnostic = diag)
-                409 -> RepoResult.Failure(backendMsg ?: "Request conflicted with current state (HTTP 409).", diagnostic = diag)
-                410 -> RepoResult.Failure(backendMsg ?: "Requested ticket has expired (HTTP 410).", diagnostic = diag)
-                423 -> RepoResult.Failure(backendMsg ?: "Feature disabled by administrator (HTTP 423).", diagnostic = diag)
-                else -> RepoResult.Failure(backendMsg ?: "Backend error (HTTP ${e.code()}).", diagnostic = diag)
+                403 -> {
+                    val friendly403 = when (errorCode) {
+                        "FREE_ACCESS_EXPIRED" -> "Your temporary FREE access has expired. Watch rewarded ads to earn new tickets."
+                        "ADMIN_REQUIRED" -> "Admin authorization required."
+                        else -> backendMsg ?: "Access denied."
+                    }
+                    RepoResult.Failure(friendly403, diagnostic = diag)
+                }
+                404 -> RepoResult.Failure(backendMsg ?: "Requested item is unavailable.", diagnostic = diag)
+                409 -> RepoResult.Failure(backendMsg ?: "Request could not be completed.", diagnostic = diag)
+                410 -> RepoResult.Failure(backendMsg ?: "Requested ticket has expired.", diagnostic = diag)
+                423 -> RepoResult.Failure(backendMsg ?: "Feature disabled by administrator.", diagnostic = diag)
+                else -> RepoResult.Failure(backendMsg ?: "Service temporarily unavailable. Please try again.", diagnostic = diag)
             }
         } catch (e: IOException) {
             RepoResult.Failure(
-                message = "Cannot reach BGMCloud backend. Verify HTTPS URL and network.",
+                message = "Unable to connect. Please check your internet connection and try again.",
                 diagnostic = ApiDiagnostic(method = defaultMethod, endpointPath = defaultPath, errorCode = "NETWORK_ERROR")
             )
         } catch (t: Throwable) {

@@ -60,9 +60,13 @@ import com.kanglei.sana.core.config.BackendConfig
 import com.kanglei.sana.core.config.HomeLayoutMode
 import com.kanglei.sana.data.local.BackendControlsEntity
 import com.kanglei.sana.data.local.CachedVideoEntity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.material.icons.filled.ConfirmationNumber
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Image as ImageIcon
 import androidx.compose.runtime.getValue
@@ -71,6 +75,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import coil.compose.SubcomposeAsyncImage
 import com.kanglei.sana.core.security.AccessTimerClock
 import com.kanglei.sana.data.repository.StreamUrlTicket
@@ -94,6 +99,7 @@ fun HomeScreen(
     savingProgress: Map<String, Float>,
     controls: BackendControlsEntity,
     adsManager: UnityAdsManager,
+    isAdmin: Boolean = false,
     layoutMode: HomeLayoutMode = HomeLayoutMode.GRID,
     searchQuery: String,
     selectedBucket: String?,
@@ -121,6 +127,8 @@ fun HomeScreen(
     isTemporarySession: Boolean = false,
     tempAccessRemainingMs: Long = 0L,
     canCreateAccount: Boolean = false,
+    newlyIssuedSecretKey: String? = null,
+    onDismissSecretKey: () -> Unit = {},
     onOpenCreateAccount: () -> Unit = {},
     onOpenTickets: () -> Unit = {},
     onSaveVideo: (CachedVideoEntity) -> Unit,
@@ -202,7 +210,11 @@ fun HomeScreen(
                     letterSpacing = 3.sp
                 )
                 Text(
-                    text = "${controls.totalVerifiedArchive} VERIFIED · ${controls.totalUnavailableArchive} UNAVAILABLE",
+                    text = if (isAdmin) {
+                        "${controls.totalVerifiedArchive} VERIFIED · ${controls.totalUnavailableArchive} UNAVAILABLE"
+                    } else {
+                        stringResource(R.string.tagline)
+                    },
                     style = MaterialTheme.typography.labelSmall
                 )
             }
@@ -278,27 +290,105 @@ fun HomeScreen(
                 .testTag("home_search_input")
         )
 
-        // Five Neon storage buckets filter bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FilterTabButton(
-                label = "ALL",
-                selected = selectedBucket == null,
-                onClick = { onBucketChange(null) },
-                testTag = "bucket_filter_all"
-            )
-            BackendConfig.storageProjects.forEachIndexed { idx, project ->
-                FilterTabButton(
-                    label = "0${idx + 1}",
-                    selected = selectedBucket == project,
-                    onClick = { onBucketChange(project) },
-                    testTag = "bucket_filter_0${idx + 1}"
+        if (!newlyIssuedSecretKey.isNullOrBlank()) {
+            val context = LocalContext.current
+            var copied by remember(newlyIssuedSecretKey) { mutableStateOf(false) }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .border(1.5.dp, CrimsonDeep)
+                    .background(PureBlack)
+                    .padding(12.dp)
+                    .testTag("home_secret_key_card"),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Key,
+                        contentDescription = "Your Secret Key",
+                        tint = CrimsonDeep,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "YOUR SECRET KEY (SAVE NOW)",
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        letterSpacing = 1.sp,
+                        color = CrimsonDeep
+                    )
+                }
+                Text(
+                    text = newlyIssuedSecretKey,
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    letterSpacing = 1.2.sp,
+                    color = CrimsonDeep,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, CrimsonDeep)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("issued_secret_key_text")
                 )
+                Text(
+                    text = "Save this Secret Key now. Use it in the KEY tab to sign back in and keep your remaining temporary access. It will not be shown again.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CrimsonDeep
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CrimsonActionButton(
+                        label = if (copied) "COPIED" else "COPY SECRET KEY",
+                        icon = Icons.Default.ContentCopy,
+                        filled = true,
+                        onClick = {
+                            val cm = context.getSystemService(ClipboardManager::class.java)
+                            cm?.setPrimaryClip(ClipData.newPlainText("KangleiSana Secret Key", newlyIssuedSecretKey))
+                            copied = true
+                        },
+                        modifier = Modifier.weight(1f),
+                        testTag = "copy_secret_key_button"
+                    )
+                    CrimsonActionButton(
+                        label = "SAVED",
+                        filled = false,
+                        onClick = onDismissSecretKey,
+                        testTag = "dismiss_secret_key_button"
+                    )
+                }
+            }
+        }
+
+        // Five Neon storage buckets filter bar (Admin only)
+        if (isAdmin) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterTabButton(
+                    label = "ALL",
+                    selected = selectedBucket == null,
+                    onClick = { onBucketChange(null) },
+                    testTag = "bucket_filter_all"
+                )
+                BackendConfig.storageProjects.forEachIndexed { idx, project ->
+                    FilterTabButton(
+                        label = "0${idx + 1}",
+                        selected = selectedBucket == project,
+                        onClick = { onBucketChange(project) },
+                        testTag = "bucket_filter_0${idx + 1}"
+                    )
+                }
             }
         }
 
@@ -454,16 +544,16 @@ fun HomeScreen(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
-                        text = if (!backendConfigured) "BACKEND REQUIRED" else stringResource(R.string.empty_catalog),
+                        text = if (!backendConfigured) "LIBRARY UNAVAILABLE" else stringResource(R.string.empty_catalog),
                         style = MaterialTheme.typography.titleMedium,
                         letterSpacing = 2.sp
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
                         text = if (!backendConfigured) {
-                            "Connect BGMCLOUD_API_BASE_URL to load the 1,879 verified archive entries across bgmCloud-01 to bgmCloud-05."
+                            "Unable to load the media library right now. Tap Refresh to try again."
                         } else {
-                            "No matching videos cached. Tap Refresh to query BGMCloud."
+                            "No matching items found. Tap Refresh to reload."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = CrimsonDeep
@@ -490,6 +580,7 @@ fun HomeScreen(
                         VideoPreviewGridCard(
                             video = video,
                             isImage = isImg,
+                            isAdmin = isAdmin,
                             isWatched = video.id in watchedIds,
                             isSaved = video.id in savedIds,
                             savingProgress = savingProgress[video.id],
@@ -518,6 +609,7 @@ fun HomeScreen(
                         VideoCatalogueRow(
                             video = video,
                             isImage = isImageItem(video),
+                            isAdmin = isAdmin,
                             isWatched = isWatched,
                             isSaved = isSaved,
                             savingProgress = progress,
@@ -612,6 +704,7 @@ private fun shortBucketLabel(storageProject: String): String {
 private fun VideoPreviewGridCard(
     video: CachedVideoEntity,
     isImage: Boolean,
+    isAdmin: Boolean = false,
     isWatched: Boolean,
     isSaved: Boolean,
     savingProgress: Float?,
@@ -682,22 +775,24 @@ private fun VideoPreviewGridCard(
                 )
             }
 
-            // Top-left storage bucket index
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(6.dp)
-                    .background(PureBlack)
-                    .border(1.dp, CrimsonDeep)
-                    .padding(horizontal = 5.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = shortBucketLabel(video.storageProject),
-                    fontFamily = MonoFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 9.sp,
-                    color = CrimsonDeep
-                )
+            // Top-left storage bucket index (Admin only)
+            if (isAdmin && video.storageProject.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .background(PureBlack)
+                        .border(1.dp, CrimsonDeep)
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = shortBucketLabel(video.storageProject),
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 9.sp,
+                        color = CrimsonDeep
+                    )
+                }
             }
 
             // Top-right media type / orientation badge
@@ -821,7 +916,7 @@ private fun VideoPreviewGridCard(
                 if (isSaved) {
                     StateChip(label = stringResource(R.string.state_saved), filled = true)
                 }
-                if (!video.visible) {
+                if (isAdmin && !video.visible) {
                     StateChip(label = "HIDDEN", filled = false)
                 }
             }
@@ -837,7 +932,7 @@ private fun VideoPreviewGridCard(
                         .height(6.dp)
                 )
                 Text(
-                    text = "ENCRYPTING ${(savingProgress * 100).toInt()}%",
+                    text = "SAVING ${(savingProgress * 100).toInt()}%",
                     fontFamily = MonoFontFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 9.sp,
@@ -852,6 +947,7 @@ private fun VideoPreviewGridCard(
 private fun VideoCatalogueRow(
     video: CachedVideoEntity,
     isImage: Boolean = false,
+    isAdmin: Boolean = false,
     isWatched: Boolean,
     isSaved: Boolean,
     savingProgress: Float?,
@@ -882,8 +978,14 @@ private fun VideoCatalogueRow(
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.height(4.dp))
+                val metaText = buildList {
+                    if (isAdmin && video.storageProject.isNotBlank()) add(video.storageProject)
+                    add(formatDuration(video.durationMs))
+                    add(formatBytes(video.sizeBytes))
+                    add(if (video.width > video.height) "LANDSCAPE" else "PORTRAIT")
+                }.joinToString(" · ")
                 Text(
-                    text = "${video.storageProject} · ${formatDuration(video.durationMs)} · ${formatBytes(video.sizeBytes)} · ${if (video.width > video.height) "LANDSCAPE" else "PORTRAIT"}",
+                    text = metaText,
                     fontFamily = MonoFontFamily,
                     fontSize = 10.sp,
                     color = CrimsonDeep,
@@ -946,7 +1048,7 @@ private fun VideoCatalogueRow(
             if (isSaved) {
                 StateChip(label = stringResource(R.string.state_saved), filled = true)
             }
-            if (!video.visible) {
+            if (isAdmin && !video.visible) {
                 StateChip(label = "HIDDEN", filled = false)
             }
         }
@@ -964,7 +1066,7 @@ private fun VideoCatalogueRow(
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                text = "ENCRYPTING AES-GCM ${(savingProgress * 100).toInt()}%",
+                text = "SAVING ${(savingProgress * 100).toInt()}%",
                 fontFamily = MonoFontFamily,
                 fontWeight = FontWeight.Bold,
                 fontSize = 9.sp,

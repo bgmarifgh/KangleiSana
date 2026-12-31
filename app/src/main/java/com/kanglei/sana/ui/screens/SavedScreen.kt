@@ -55,6 +55,7 @@ fun SavedScreen(
     savedVideos: List<SavedVideoEntity>,
     controls: BackendControlsEntity,
     adsManager: UnityAdsManager,
+    isAdmin: Boolean = false,
     rewardStatus: String?,
     hasRewardToken: Boolean,
     onPlayOffline: (SavedVideoEntity) -> Unit,
@@ -85,7 +86,11 @@ fun SavedScreen(
                     letterSpacing = 3.sp
                 )
                 Text(
-                    text = "AES-256-GCM · KEYSTORE · ${formatBytes(totalVaultBytes)}",
+                    text = if (isAdmin) {
+                        "AES-256-GCM · KEYSTORE · ${formatBytes(totalVaultBytes)}"
+                    } else {
+                        "${savedVideos.size} OFFLINE ITEMS · ${formatBytes(totalVaultBytes)}"
+                    },
                     style = MaterialTheme.typography.labelSmall
                 )
             }
@@ -122,9 +127,9 @@ fun SavedScreen(
                     )
                     Text(
                         text = if (controls.requireRewardForOfflineSave) {
-                            "Backend requires reward verification before Save."
+                            "Watch a completed ad to unlock an offline save."
                         } else {
-                            "Verify completion to unlock a Save token."
+                            "Optional rewarded ad for offline downloads."
                         },
                         style = MaterialTheme.typography.labelSmall
                     )
@@ -191,8 +196,13 @@ fun SavedScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val meta = buildList {
+                                        if (isAdmin && entry.storageProject.isNotBlank()) add(entry.storageProject)
+                                        add(formatDuration(entry.durationMs))
+                                        add(formatBytes(entry.encryptedSizeBytes))
+                                    }.joinToString(" · ")
                                     Text(
-                                        text = "${entry.storageProject} · ${formatDuration(entry.durationMs)} · ${formatBytes(entry.encryptedSizeBytes)}",
+                                        text = meta,
                                         fontFamily = MonoFontFamily,
                                         fontSize = 10.sp,
                                         color = CrimsonDeep
@@ -218,7 +228,9 @@ fun SavedScreen(
                             Spacer(Modifier.height(6.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 StateChip(label = "SAVED", filled = true)
-                                StateChip(label = "AES-GCM", filled = false)
+                                if (isAdmin) {
+                                    StateChip(label = "AES-GCM", filled = false)
+                                }
                                 StateChip(
                                     label = "EXP ${formatRemaining(entry.expiresAtEpochMs)}",
                                     filled = false

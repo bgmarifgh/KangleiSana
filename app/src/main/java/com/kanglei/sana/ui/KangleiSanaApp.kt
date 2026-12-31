@@ -134,6 +134,7 @@ fun KangleiSanaApp(
             ImageViewerScreen(
                 images = imageCatalog,
                 startIndex = state.imageViewerStartIndex,
+                isAdmin = session.isAdmin,
                 thumbnailLoader = container.mediaThumbnailLoader,
                 resolveStreamTicket = viewModel::resolveStreamTicket,
                 onBack = { viewModel.navigateBack() }
@@ -149,6 +150,7 @@ fun KangleiSanaApp(
                 watchedIds = watchedIds,
                 savingProgress = state.savingProgress,
                 shuffleMode = state.shuffleMode,
+                isAdmin = session.isAdmin,
                 controls = controls,
                 mediaOkHttpClient = container.mediaOkHttpClient,
                 cryptoManager = container.cryptoManager,
@@ -178,7 +180,7 @@ fun KangleiSanaApp(
             if (session.isAdmin) {
                 add(NavTab(AppRoute.ADMIN, "ADMIN", Icons.Default.AdminPanelSettings, "nav_admin"))
             }
-            add(NavTab(AppRoute.SYSTEM, "SYS", Icons.Default.Settings, "nav_system"))
+            add(NavTab(AppRoute.SYSTEM, if (session.isAdmin) "SYS" else "ACCT", Icons.Default.Settings, "nav_system"))
         }
 
         Column(
@@ -196,6 +198,7 @@ fun KangleiSanaApp(
                         savingProgress = state.savingProgress,
                         controls = controls,
                         adsManager = container.unityAdsManager,
+                        isAdmin = session.isAdmin,
                         layoutMode = state.homeLayoutMode,
                         searchQuery = state.searchQuery,
                         selectedBucket = state.selectedBucket,
@@ -223,6 +226,8 @@ fun KangleiSanaApp(
                         isTemporarySession = state.isTemporarySession,
                         tempAccessRemainingMs = state.tempAccessRemainingMs,
                         canCreateAccount = state.canCreateAccount,
+                        newlyIssuedSecretKey = state.newlyIssuedSecretKey,
+                        onDismissSecretKey = viewModel::dismissNewlyIssuedSecretKey,
                         onOpenCreateAccount = {
                             viewModel.clearRegistrationFeedback()
                             viewModel.navigateTo(AppRoute.REGISTER)
@@ -233,6 +238,7 @@ fun KangleiSanaApp(
                     )
                     AppRoute.HISTORY -> HistoryScreen(
                         entries = watchedHistory,
+                        isAdmin = session.isAdmin,
                         onReplayVideo = { videoId ->
                             val idx = videoCatalog.indexOfFirst { it.id == videoId }.coerceAtLeast(0)
                             viewModel.openFeedAt(idx)
@@ -243,6 +249,7 @@ fun KangleiSanaApp(
                         savedVideos = savedVideos,
                         controls = controls,
                         adsManager = container.unityAdsManager,
+                        isAdmin = session.isAdmin,
                         rewardStatus = state.rewardStatus,
                         hasRewardToken = !state.rewardToken.isNullOrBlank(),
                         onPlayOffline = viewModel::openOfflineVideo,
@@ -286,6 +293,10 @@ fun KangleiSanaApp(
                         readiness = state.configReadiness,
                         unityStatus = unityStatus,
                         unityDiagnostics = unityDiagnostics,
+                        isTemporarySession = state.isTemporarySession,
+                        tempAccessRemainingMs = state.tempAccessRemainingMs,
+                        newlyIssuedSecretKey = state.newlyIssuedSecretKey,
+                        onDismissSecretKey = viewModel::dismissNewlyIssuedSecretKey,
                         onRetryBanner = { container.unityAdsManager.requestBannerRetry(manual = true) },
                         onSignOut = viewModel::signOut
                     )

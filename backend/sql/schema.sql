@@ -140,3 +140,13 @@ CREATE INDEX IF NOT EXISTS idx_ks_ticket_batches_device ON ks_ticket_batches(dev
 CREATE INDEX IF NOT EXISTS idx_ks_access_tickets_user ON ks_access_tickets(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_ks_access_tickets_device ON ks_access_tickets(device_id_hash, status);
 
+CREATE TABLE IF NOT EXISTS ks_free_access_profiles (
+    user_id UUID PRIMARY KEY REFERENCES ks_users(id) ON DELETE CASCADE,
+    device_id_hash TEXT NOT NULL UNIQUE,
+    key_issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    access_expires_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ks_free_access_device ON ks_free_access_profiles(device_id_hash);
+

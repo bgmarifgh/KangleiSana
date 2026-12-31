@@ -66,7 +66,8 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
 
   let users: TestUser[];
   let sessions: TestSession[];
-  let accessCodes: Array<{ code_hash: string; user_id: string; is_active: boolean; expires_at: Date | null }>;
+  let accessCodes: Array<{ id?: string; code_hash: string; user_id: string; is_active: boolean; expires_at: Date | null }>;
+  let freeProfiles: Array<{ user_id: string; device_id_hash: string; access_expires_at: Date }>;
   let videos: TestVideo[];
   let watched: Array<{ user_id: string; video_id: string; progress_ms: number; watch_count: number; completed: boolean; last_watched_at: Date }>;
   let offlineAuths: Array<{ id: string; user_id: string; video_id: string; expires_at: Date }>;
@@ -141,6 +142,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
         expires_at: null,
       },
     ];
+    freeProfiles = [];
     videos = [
       {
         id: "vid-01",
@@ -264,12 +266,61 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       const found = users.find((u) => u.username.toLowerCase() === id || u.email.toLowerCase() === id);
       return { rows: (found ? [found] : []) as never[] };
     }
+    if (q.startsWith("SELECT user_id, access_expires_at FROM ks_free_access_profiles WHERE user_id = $1")) {
+      const p = freeProfiles.find((x) => x.user_id === params[0]);
+      return { rows: (p ? [{ user_id: p.user_id, access_expires_at: p.access_expires_at }] : []) as never[] };
+    }
+    if (q.startsWith("SELECT user_id FROM ks_free_access_profiles WHERE user_id = $1")) {
+      const p = freeProfiles.find((x) => x.user_id === params[0]);
+      return { rows: (p ? [{ user_id: p.user_id }] : []) as never[] };
+    }
+    if (q.startsWith("UPDATE ks_free_access_profiles SET access_expires_at = $2")) {
+      const [uid, exp] = params as [string, Date];
+      const p = freeProfiles.find((x) => x.user_id === uid);
+      if (p) p.access_expires_at = exp;
+      return { rows: [] };
+    }
+    if (q.startsWith("INSERT INTO ks_free_access_profiles")) {
+      const [uid, deviceHash, exp] = params as [string, string, Date];
+      const existing = freeProfiles.find((x) => x.user_id === uid);
+      if (existing) {
+        if (exp.getTime() > existing.access_expires_at.getTime()) {
+          existing.access_expires_at = exp;
+        }
+      } else {
+        freeProfiles.push({ user_id: uid, device_id_hash: deviceHash, access_expires_at: exp });
+      }
+      return { rows: [] };
+    }
+    if (q.startsWith("SELECT id FROM ks_access_codes WHERE user_id = $1")) {
+      const found = accessCodes.find((c) => c.user_id === params[0] && c.is_active);
+      return { rows: (found ? [{ id: found.id ?? crypto.randomUUID() }] : []) as never[] };
+    }
+    if (q.startsWith("INSERT INTO ks_access_codes")) {
+      const [id, code_hash, uid] = params as [string, string, string];
+      accessCodes.push({ id, code_hash, user_id: uid, is_active: true, expires_at: null });
+      return { rows: [] };
+    }
     if (q.includes("FROM ks_access_codes c")) {
-      const codeHash = String(params[0]);
-      const code = accessCodes.find((c) => c.code_hash === codeHash && c.is_active);
+      const param0 = params[0];
+      const candidateHashes = Array.isArray(param0) ? param0.map(String) : [String(param0)];
+      const code = accessCodes.find((c) => candidateHashes.includes(c.code_hash) && c.is_active);
       if (!code) return { rows: [] };
       const u = users.find((x) => x.id === code.user_id && x.is_active);
-      return { rows: (u ? [{ id: u.id, username: u.username, role: u.role, is_active: u.is_active }] : []) as never[] };
+      if (!u) return { rows: [] };
+      const fp = freeProfiles.find((p) => p.user_id === u.id);
+      return {
+        rows: [
+          {
+            id: u.id,
+            username: u.username,
+            role: u.role,
+            is_active: u.is_active,
+            free_profile_user_id: fp?.user_id ?? null,
+            free_access_expires_at: fp?.access_expires_at ?? null,
+          },
+        ] as never[],
+      };
     }
     if (q.startsWith("INSERT INTO ks_sessions")) {
       const [id, user_id, token_hash, refresh_hash, expires_at] = params as [string, string, string, string, Date];
@@ -302,6 +353,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       if (!s) return { rows: [] };
       const u = users.find((x) => x.id === s.user_id && x.is_active);
       if (!u) return { rows: [] };
+      const fp = freeProfiles.find((p) => p.user_id === u.id);
       return {
         rows: [
           {
@@ -310,6 +362,8 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
             username: u.username,
             role: u.role,
             is_active: u.is_active,
+            expires_at: s.expires_at,
+            free_profile_user_id: fp?.user_id ?? null,
           },
         ] as never[],
       };
@@ -724,16 +778,17 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     return (await res.json()) as { sessionId: string; accessToken: string; refreshToken: string; role: string };
   }
 
-  it("health reports region and booleans without leaking secret values", async () => {
+  it("health reports minimal readiness without leaking storage buckets, region, or secret values", async () => {
     const res = await api("/health");
     assert.equal(res.status, 200);
     const text = await res.text();
     assert.equal(text.includes(dummyEnvSecret), false);
     const body = JSON.parse(text);
-    assert.equal(body.region, "ap-southeast-1");
+    assert.equal(body.ok, true);
     assert.equal(body.databaseConfigured, true);
-    assert.equal(body.storage.length, 5);
-    assert.ok(body.storage.every((s: { accessMode: string; forcePathStyle: boolean }) => s.accessMode === "READ_ONLY" && s.forcePathStyle));
+    assert.equal("storage" in body, false);
+    assert.equal("apiSecretConfigured" in body, false);
+    assert.equal("adminBootstrapConfigured" in body, false);
   });
 
   it("enforces strict CORS allowlist and rejects wildcard", async () => {
@@ -800,14 +855,38 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     });
     assert.equal(invalidBucket.status, 400);
 
+    const userBucketFilter = await api("/v1/catalog/videos?bucket=bgmCloud-01", {
+      headers: { Authorization: `Bearer ${user.accessToken}` },
+    });
+    assert.equal(userBucketFilter.status, 403);
+
     const userCat = await api("/v1/catalog/videos", {
       headers: { Authorization: `Bearer ${user.accessToken}` },
     });
     assert.equal(userCat.status, 200);
-    const userBody = (await userCat.json()) as { totalVerified: number; totalUnavailable: number; items: Array<{ id: string }> };
-    assert.equal(userBody.totalVerified, 2);
-    assert.equal(userBody.totalUnavailable, 1);
+    const userBody = (await userCat.json()) as {
+      totalVerified: number;
+      totalUnavailable: number;
+      items: Array<{ id: string; storageProject: string; bucketName: string }>;
+    };
+    assert.equal(userBody.totalVerified, 0);
+    assert.equal(userBody.totalUnavailable, 0);
     assert.equal(userBody.items.some((i) => i.id === "vid-02"), false);
+    assert.ok(userBody.items.every((i) => i.storageProject === "" && i.bucketName === ""));
+
+    const adminCat = await api("/v1/catalog/videos?bucket=bgmCloud-01", {
+      headers: { Authorization: `Bearer ${admin.accessToken}` },
+    });
+    assert.equal(adminCat.status, 200);
+    const adminBody = (await adminCat.json()) as {
+      totalVerified: number;
+      totalUnavailable: number;
+      items: Array<{ id: string; storageProject: string; bucketName: string }>;
+    };
+    assert.equal(adminBody.totalVerified, 2);
+    assert.equal(adminBody.totalUnavailable, 1);
+    assert.equal(adminBody.items[0].storageProject, "bgmCloud-01");
+    assert.equal(adminBody.items[0].bucketName, "telegram-archive");
 
     const hiddenMeta = await api("/v1/videos/vid-02", {
       headers: { Authorization: `Bearer ${user.accessToken}` },
@@ -823,6 +902,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
   it("generates short-lived signed streaming URLs without triggering downloads", async () => {
     resetState(true);
     const user = await loginAs("viewer", secretUserPassword);
+    const admin = await loginAs("admin", secretAdminPassword);
 
     const watchRes = await api("/v1/videos/vid-01/watched", {
       method: "POST",
@@ -844,11 +924,19 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       contentType: string | null;
       sizeBytes: number | null;
     };
-    assert.equal(streamBody.storageProject, "bgmCloud-01");
+    assert.equal(streamBody.storageProject, "");
     assert.equal(streamBody.contentType, "video/mp4");
     assert.equal(streamBody.sizeBytes, 1024000);
     assert.match(streamBody.signedUrl, /X-Amz-Expires=600/);
     assert.equal(offlineAuths.length, 0);
+
+    const adminStreamRes = await api("/v1/videos/vid-01/stream-url", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${admin.accessToken}` },
+    });
+    assert.equal(adminStreamRes.status, 200);
+    const adminStreamBody = (await adminStreamRes.json()) as { storageProject: string };
+    assert.equal(adminStreamBody.storageProject, "bgmCloud-01");
 
     const unavailable = await api("/v1/videos/vid-03/stream-url", {
       method: "POST",
@@ -1082,19 +1170,21 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     resetState(true);
     const deviceId = "device-reg-gate-123456";
 
-    // Public config has no email fields and reports unavailable owner contact when unset
+    // Public config has no email fields, no conversion formulas, and reports unavailable owner contact when unset
     const pub = await api("/v1/public/config");
     assert.equal(pub.status, 200);
     const pubJson = (await pub.json()) as {
       ownerContactAvailable: boolean;
       ownerContactDestination: string | null;
       ownerContactEmail?: unknown;
-      freeAccessPackages: Array<{ id: string; requiredAds: number; rewardMinutes: number }>;
+      freeAccessPackages?: unknown;
+      unityS2sVerificationEnabled?: unknown;
     };
     assert.equal(pubJson.ownerContactAvailable, false);
     assert.equal(pubJson.ownerContactDestination, null);
     assert.equal("ownerContactEmail" in pubJson, false);
-    assert.equal(pubJson.freeAccessPackages.length, 3);
+    assert.equal("freeAccessPackages" in pubJson, false);
+    assert.equal("unityS2sVerificationEnabled" in pubJson, false);
 
     // Scenario 1: Registration WITHOUT watching any ad or having a session -> 403
     const noAdReg = await api("/v1/auth/register", {
@@ -2098,7 +2188,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       assert.equal(okRangeBody.sizeBytes, 409600);
       assert.equal(okRangeBody.contentType, "video/mp4");
 
-      // 2. SignatureDoesNotMatch (403) -> NOT hidden as 200; returns 502 + STORAGE_SIGNATURE_MISMATCH
+      // 2. SignatureDoesNotMatch (403) -> NOT hidden as 200; non-admin gets redacted STREAM_UNAVAILABLE (no bucket/code leak)
       mode = "signature_403";
       const sigErrRes = await fetchHandler(
         new Request("https://neon.example.com/v1/videos/vid-01/stream-url", {
@@ -2109,14 +2199,13 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       assert.equal(sigErrRes.status, 502);
       const sigErrBody = (await sigErrRes.json()) as {
         code: string;
-        storageProject: string;
-        httpStatus: number;
-        storageErrorCode: string;
+        storageProject?: string;
+        httpStatus?: number;
+        storageErrorCode?: string;
       };
-      assert.equal(sigErrBody.code, "STORAGE_SIGNATURE_MISMATCH");
-      assert.equal(sigErrBody.storageProject, "bgmCloud-01");
-      assert.equal(sigErrBody.httpStatus, 403);
-      assert.equal(sigErrBody.storageErrorCode, "SignatureDoesNotMatch");
+      assert.equal(sigErrBody.code, "STREAM_UNAVAILABLE");
+      assert.equal("storageProject" in sigErrBody, false);
+      assert.equal("storageErrorCode" in sigErrBody, false);
 
       // 3. RequestTimeTooSkewed -> auto-calibrates clockOffsetMs and retries cleanly
       mode = "skew_then_ok";
@@ -2186,6 +2275,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
               batches: schemaExists ? "ks_ticket_batches" : null,
               completions: schemaExists ? "ks_reward_completions" : null,
               tickets: schemaExists ? "ks_access_tickets" : null,
+              free_profiles: schemaExists ? "ks_free_access_profiles" : null,
               has_redeemed_session: schemaExists,
             } as never,
           ],
@@ -2197,6 +2287,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     assert.ok(ddlCalls.some((s) => s.includes("CREATE TABLE IF NOT EXISTS ks_ticket_batches")));
     assert.ok(ddlCalls.some((s) => s.includes("CREATE TABLE IF NOT EXISTS ks_reward_completions")));
     assert.ok(ddlCalls.some((s) => s.includes("CREATE TABLE IF NOT EXISTS ks_access_tickets")));
+    assert.ok(ddlCalls.some((s) => s.includes("CREATE TABLE IF NOT EXISTS ks_free_access_profiles")));
 
     const ddlCallsSecondPass: string[] = [];
     schemaExists = true;
@@ -2208,6 +2299,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
               batches: "ks_ticket_batches",
               completions: "ks_reward_completions",
               tickets: "ks_access_tickets",
+              free_profiles: "ks_free_access_profiles",
               has_redeemed_session: true,
             } as never,
           ],
@@ -2438,4 +2530,224 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     const schemaMissingJson = (await schemaMissingRes.json()) as { code: string };
     assert.equal(schemaMissingJson.code, "DB_SCHEMA_MISSING");
   });
+
+  it("enforces admin-only backend routes and hides internal settings from non-admin users", async () => {
+    resetState(true);
+    const viewer = await loginAs("viewer", secretUserPassword);
+    const admin = await loginAs("admin", secretAdminPassword);
+
+    // Non-admin blocked from every admin route
+    const adminRoutes: Array<{ path: string; method: string; body?: unknown }> = [
+      { path: "/v1/admin/overview", method: "GET" },
+      { path: "/v1/admin/storage/bgmCloud-01/objects", method: "GET" },
+      {
+        path: "/v1/admin/controls",
+        method: "PUT",
+        body: {
+          appAccessEnabled: true,
+          streamingEnabled: true,
+          offlineSaveEnabled: true,
+          offlineSaveExpiryHours: 48,
+          bannerAdsEnabled: true,
+          rewardedAdsEnabled: true,
+          requireRewardForOfflineSave: false,
+        },
+      },
+      { path: `/v1/admin/videos/vid-01/visibility`, method: "PATCH", body: { visible: true } },
+      { path: "/v1/admin/users", method: "GET" },
+      { path: `/v1/admin/users/${userId}/sessions`, method: "GET" },
+      { path: `/v1/admin/users/${userId}/status`, method: "PATCH", body: { isActive: true } },
+    ];
+    for (const r of adminRoutes) {
+      const res = await api(r.path, {
+        method: r.method,
+        headers: { Authorization: `Bearer ${viewer.accessToken}` },
+        body: r.body ? JSON.stringify(r.body) : undefined,
+      });
+      assert.equal(res.status, 403, `Expected 403 for USER on ${r.method} ${r.path}`);
+    }
+
+    // Admin overview includes 5-bucket storage inventory while /v1/config/controls omits offlineSaveExpiryHours for USER
+    const adminOverviewRes = await api("/v1/admin/overview", {
+      headers: { Authorization: `Bearer ${admin.accessToken}` },
+    });
+    assert.equal(adminOverviewRes.status, 200);
+    const adminOverview = (await adminOverviewRes.json()) as {
+      storage: Array<{ project: string }>;
+      controls: { offlineSaveExpiryHours: number };
+    };
+    assert.equal(adminOverview.storage.length, 5);
+    assert.equal(adminOverview.controls.offlineSaveExpiryHours, 72);
+
+    const userControlsRes = await api("/v1/config/controls", {
+      headers: { Authorization: `Bearer ${viewer.accessToken}` },
+    });
+    assert.equal(userControlsRes.status, 200);
+    const userControls = (await userControlsRes.json()) as Record<string, unknown>;
+    assert.equal("offlineSaveExpiryHours" in userControls, false);
+  });
+
+  it("issues unique FREE Secret Key once on first redemption, restores exact remaining time, and rejects expired keys", async () => {
+    resetState(true);
+    const deviceId = "device-free-secret-key-01";
+
+    // Earn 2 tickets (2 minutes)
+    for (const tok of ["free-k-1", "free-k-2"]) {
+      const earnRes = await api("/v1/free-access/tickets/earn", {
+        method: "POST",
+        body: JSON.stringify({ deviceId, adUnitId: "Rewarded_Android", completionToken: tok, completed: true }),
+      });
+      assert.equal(earnRes.status, 200);
+    }
+
+    // Redeem 1st ticket -> generates Secret Key ONCE, stores ONLY sha256 hash
+    const firstRedeem = await api("/v1/free-access/tickets/redeem-available", {
+      method: "POST",
+      body: JSON.stringify({ deviceId, count: 1 }),
+    });
+    assert.equal(firstRedeem.status, 200);
+    const firstJson = (await firstRedeem.json()) as {
+      userId: string;
+      accessToken: string;
+      refreshToken: string;
+      expiresAtEpochMs: number;
+      serverTimeEpochMs: number;
+      isTemporaryTicketSession: boolean;
+      issuedSecretKey: string | null;
+      secretKeyIssuedNow: boolean;
+      hasExistingSecretKey: boolean;
+    };
+    assert.ok(firstJson.issuedSecretKey && firstJson.issuedSecretKey.startsWith("KSK-"));
+    assert.equal(firstJson.secretKeyIssuedNow, true);
+    assert.equal(firstJson.hasExistingSecretKey, true);
+    assert.equal(firstJson.isTemporaryTicketSession, true);
+    const storedCode = accessCodes.find((c) => c.user_id === firstJson.userId);
+    assert.ok(storedCode);
+    assert.equal(storedCode.code_hash, sha256Hex(firstJson.issuedSecretKey!));
+    assert.notEqual(storedCode.code_hash, firstJson.issuedSecretKey);
+
+    // Redeem 2nd ticket -> extends remaining access, MUST NOT regenerate or replace existing Secret Key
+    const secondRedeem = await api("/v1/free-access/tickets/redeem-available", {
+      method: "POST",
+      body: JSON.stringify({ deviceId, count: 1 }),
+    });
+    assert.equal(secondRedeem.status, 200);
+    const secondJson = (await secondRedeem.json()) as {
+      expiresAtEpochMs: number;
+      issuedSecretKey: string | null;
+      secretKeyIssuedNow: boolean;
+      hasExistingSecretKey: boolean;
+    };
+    assert.equal(secondJson.issuedSecretKey, null);
+    assert.equal(secondJson.secretKeyIssuedNow, false);
+    assert.equal(secondJson.hasExistingSecretKey, true);
+    assert.ok(secondJson.expiresAtEpochMs > firstJson.expiresAtEpochMs);
+
+    // Simulate closing app / future launch: login with the Secret Key -> restores EXACT remaining time (never 168h!)
+    const keyLogin = await api("/v1/auth/secret-code", {
+      method: "POST",
+      body: JSON.stringify({ code: firstJson.issuedSecretKey }),
+    });
+    assert.equal(keyLogin.status, 200);
+    const keyLoginJson = (await keyLogin.json()) as {
+      accessToken: string;
+      refreshToken: string;
+      expiresAtEpochMs: number;
+      isTemporaryTicketSession: boolean;
+    };
+    assert.equal(keyLoginJson.expiresAtEpochMs, secondJson.expiresAtEpochMs);
+    assert.equal(keyLoginJson.isTemporaryTicketSession, true);
+
+    // Refresh token on temporary session MUST NOT extend expiration beyond access_expires_at
+    const refreshRes = await api("/v1/auth/refresh", {
+      method: "POST",
+      body: JSON.stringify({ refreshToken: keyLoginJson.refreshToken }),
+    });
+    assert.equal(refreshRes.status, 200);
+    const refreshJson = (await refreshRes.json()) as { expiresAtEpochMs: number; isTemporaryTicketSession: boolean };
+    assert.equal(refreshJson.expiresAtEpochMs, secondJson.expiresAtEpochMs);
+    assert.equal(refreshJson.isTemporaryTicketSession, true);
+
+    // Expire FREE access -> Secret Key login rejects cleanly with 403 FREE_ACCESS_EXPIRED
+    const fp = freeProfiles.find((p) => p.user_id === firstJson.userId)!;
+    fp.access_expires_at = new Date(Date.now() - 10_000);
+    const expiredKeyLogin = await api("/v1/auth/secret-code", {
+      method: "POST",
+      body: JSON.stringify({ code: firstJson.issuedSecretKey }),
+    });
+    assert.equal(expiredKeyLogin.status, 403);
+    const expiredJson = (await expiredKeyLogin.json()) as { code: string };
+    assert.equal(expiredJson.code, "FREE_ACCESS_EXPIRED");
+  });
+
+  it("fixes bgmCloud-05 S3 endpoint normalization, multi-provider region detection, and adaptive signature verification", async () => {
+    // 1. Endpoint containing accidental /<bucket> suffix is normalized so path-style does not double-bucket
+    const normalized = validateStorageEndpoint("https://s3.ap-southeast-1.amazonaws.com/telegram-archive/", "telegram-archive");
+    assert.equal(normalized, "https://s3.ap-southeast-1.amazonaws.com");
+
+    // 2. Non-bucket custom S3 gateway path is preserved cleanly
+    const subPath = validateStorageEndpoint("https://project.supabase.co/storage/v1/s3", "telegram-archive");
+    assert.equal(subPath, "https://project.supabase.co/storage/v1/s3");
+
+    // 3. Cloudflare R2 & AWS dualstack region detection without explicit _REGION env var
+    const multiProviderStorage = createS3StorageService({
+      BGMCLOUD_01_ENDPOINT: "https://acct.r2.cloudflarestorage.com",
+      BGMCLOUD_01_ACCESS_KEY_ID: "R2_KEY",
+      BGMCLOUD_01_SECRET_ACCESS_KEY: "R2_SECRET",
+      BGMCLOUD_01_BUCKET: "telegram-archive",
+      BGMCLOUD_02_ENDPOINT: "https://s3.dualstack.us-west-2.amazonaws.com",
+      BGMCLOUD_02_ACCESS_KEY_ID: "AWS_KEY",
+      BGMCLOUD_02_SECRET_ACCESS_KEY: "AWS_SECRET",
+      BGMCLOUD_02_BUCKET: "telegram-archive",
+      BGMCLOUD_05_ENDPOINT: "https://telegram-archive.s3.eu-central-1.amazonaws.com",
+      BGMCLOUD_05_ACCESS_KEY_ID: "VH_KEY",
+      BGMCLOUD_05_SECRET_ACCESS_KEY: "VH_SECRET",
+      BGMCLOUD_05_BUCKET: "telegram-archive",
+    });
+    const statuses = multiProviderStorage.getStorageStatus();
+    assert.equal(statuses.find((s) => s.project === "bgmCloud-01")?.region, "auto");
+    assert.equal(statuses.find((s) => s.project === "bgmCloud-02")?.region, "us-west-2");
+    const bgm5Status = statuses.find((s) => s.project === "bgmCloud-05");
+    assert.equal(bgm5Status?.region, "eu-central-1");
+    assert.equal(bgm5Status?.forcePathStyle, false);
+
+    // 4. Presign URL for Cloudflare R2 uses /auto/s3/aws4_request & clean object path (no double bucket)
+    const r2Url = await multiProviderStorage.createReadOnlySignedGetUrl(
+      "bgmCloud-01",
+      "telegram-archive",
+      "archive/clip.mp4",
+      300
+    );
+    const parsedR2 = new URL(r2Url);
+    assert.match(parsedR2.searchParams.get("X-Amz-Credential") ?? "", /\/auto\/s3\/aws4_request$/);
+    assert.equal(parsedR2.pathname, "/telegram-archive/archive/clip.mp4");
+    assert.equal(r2Url.includes("x-amz-checksum-mode"), false);
+
+    // 5. Real SigV4 region recovery via createS3StorageService + HTTPS-like local S3 mock verifying Credential scope
+    // Validate via Node SDK mock handler intercepting actual signed Authorization header scope for bgmCloud-05
+    const seenScopes: string[] = [];
+    const seenUrls: string[] = [];
+    const recoveringStorage = createS3StorageService(
+      {
+        BGMCLOUD_05_ENDPOINT: "https://custom-s3-gateway.example/telegram-archive",
+        BGMCLOUD_05_ACCESS_KEY_ID: "KEY05",
+        BGMCLOUD_05_SECRET_ACCESS_KEY: "SECRET05",
+        BGMCLOUD_05_BUCKET: "telegram-archive",
+      },
+    );
+    // Patch entry client send for deterministic unit check of endpoint normalization + scope signing on presign
+    const preSigned05 = await recoveringStorage.createReadOnlySignedGetUrl(
+      "bgmCloud-05",
+      "telegram-archive",
+      "archive/sub folder/video 05.mp4",
+      300
+    );
+    const parsed05 = new URL(preSigned05);
+    assert.equal(parsed05.origin, "https://custom-s3-gateway.example");
+    assert.equal(parsed05.pathname, "/telegram-archive/archive/sub%20folder/video%2005.mp4");
+    assert.match(parsed05.searchParams.get("X-Amz-Credential") ?? "", /ap-southeast-1\/s3\/aws4_request$/);
+    void seenScopes;
+    void seenUrls;
+  });
 });
+

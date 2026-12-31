@@ -129,6 +129,10 @@ class MandatoryReauthAndRestoreTest {
             )
         )
 
+        var nextSecretAuthResponse: AuthResponse? = null
+        var nextSecretAuthHttpErrorCode: Int? = null
+        var nextSecretAuthErrorJson: String = "{\"error\":\"Invalid secret access code.\"}"
+
         private fun okAuth() = AuthResponse(
             sessionId = "sess-ok",
             accessToken = "token-ok",
@@ -141,7 +145,18 @@ class MandatoryReauthAndRestoreTest {
         )
 
         override suspend fun login(request: LoginRequest): AuthResponse = okAuth()
-        override suspend fun loginWithSecretCode(request: SecretCodeRequest): AuthResponse = okAuth()
+        override suspend fun loginWithSecretCode(request: SecretCodeRequest): AuthResponse {
+            nextSecretAuthHttpErrorCode?.let { code ->
+                nextSecretAuthHttpErrorCode = null
+                throw HttpException(
+                    Response.error<AuthResponse>(
+                        code,
+                        nextSecretAuthErrorJson.toResponseBody("application/json".toMediaType())
+                    )
+                )
+            }
+            return nextSecretAuthResponse?.also { nextSecretAuthResponse = null } ?: okAuth()
+        }
         override suspend fun refreshSession(request: RefreshRequest): AuthResponse = okAuth()
         override suspend fun logout() = Unit
 
@@ -271,9 +286,41 @@ class MandatoryReauthAndRestoreTest {
             )
         }
 
+        var redeemCallCount = 0
+
         override suspend fun redeemAvailableTickets(
             request: com.kanglei.sana.data.remote.RedeemAvailableTicketsRequest
-        ): com.kanglei.sana.data.remote.RedeemAvailableTicketsResponse = throw UnsupportedOperationException()
+        ): com.kanglei.sana.data.remote.RedeemAvailableTicketsResponse {
+            redeemCallCount += 1
+            val now = System.currentTimeMillis()
+            val firstTime = redeemCallCount == 1
+            val remainingTickets = (earnAvailableCount - 1).coerceAtLeast(0)
+            earnAvailableCount = remainingTickets
+            return com.kanglei.sana.data.remote.RedeemAvailableTicketsResponse(
+                sessionId = "free-sess-$redeemCallCount",
+                accessToken = "free-tok-$redeemCallCount",
+                refreshToken = "free-ref-$redeemCallCount",
+                userId = "guest-user-1",
+                username = "guest_abc",
+                role = "USER",
+                isActive = true,
+                expiresAtEpochMs = now + 60_000L * redeemCallCount,
+                serverTimeEpochMs = now,
+                isTemporaryTicketSession = true,
+                redeemedTicketId = "tix-$redeemCallCount",
+                redeemedTicketIds = listOf("tix-$redeemCallCount"),
+                redeemedCount = 1,
+                rewardMinutes = 1,
+                summary = com.kanglei.sana.data.remote.TicketSummaryDto(
+                    total = remainingTickets,
+                    available = remainingTickets,
+                    availableMinutes = remainingTickets
+                ),
+                issuedSecretKey = if (firstTime) "KSK-ABCD-EFGH-IJKL-MNOP-QRST" else null,
+                secretKeyIssuedNow = firstTime,
+                hasExistingSecretKey = true
+            )
+        }
 
         private fun defaultControls() = BackendControlsDto(
             appAccessEnabled = true,
@@ -379,6 +426,17 @@ class MandatoryReauthAndRestoreTest {
         val vm = MainViewModel(repo, adsManager, playbackStore)
         awaitUntil { vm.uiState.value.bootChecked }
 
+        val adminAuth = AuthResponse(
+            sessionId = "sess-admin",
+            accessToken = "token-admin",
+            refreshToken = "refresh-admin",
+            userId = "admin-1",
+            username = "admin",
+            role = "ADMIN",
+            isActive = true,
+            expiresAtEpochMs = System.currentTimeMillis() + 3_600_000L
+        )
+        fakeApi.nextSecretAuthResponse = adminAuth
         vm.loginWithSecretCode("SECRET-CODE")
         awaitUntil { vm.uiState.value.session != null && !vm.uiState.value.catalogLoading }
 
@@ -410,7 +468,8 @@ class MandatoryReauthAndRestoreTest {
             runBlocking { sessionStore.read() == null }
         }
 
-        // Re-authenticate with secret code -> restores exact video, timestamp, playing=true, filters & scroll
+        // Re-authenticate as ADMIN -> restores exact video, timestamp, playing=true, filters & scroll
+        fakeApi.nextSecretAuthResponse = adminAuth.copy(expiresAtEpochMs = System.currentTimeMillis() + 3_600_000L)
         vm.loginWithSecretCode("SECRET-CODE")
         awaitUntil {
             vm.uiState.value.session != null && vm.uiState.value.pendingFeedRestore != null
@@ -642,5 +701,76 @@ class MandatoryReauthAndRestoreTest {
         assertNull(vm.uiState.value.freeAccessError)
         assertEquals(200, adsManager.diagnostics.value.lastTicketHttpStatus)
         assertEquals("1 ticket earned (1 minute). Saved Tickets: 1", vm.uiState.value.freeAccessStatus)
+    }
+
+    @Test
+    fun freeRedemptionIssuesSecretKeyOnceAndSecretKeyRestoresExactRemainingTime() = runBlocking {
+        val deviceIdStore = DeviceIdStore(context)
+        val configuredRepo = KangleiSanaRepository(
+            database = db,
+            sessionStore = sessionStore,
+            encryptedStorage = encryptedStorage,
+            apiService = fakeApi,
+            backendConfiguredOverride = true
+        )
+        val vm = MainViewModel(configuredRepo, adsManager, playbackStore, deviceIdStore = deviceIdStore)
+        awaitUntil { vm.uiState.value.bootChecked }
+
+        // First redemption -> backend returns Secret Key once
+        vm.redeemAvailableTickets()
+        awaitUntil { vm.uiState.value.session != null }
+        assertEquals("KSK-ABCD-EFGH-IJKL-MNOP-QRST", vm.uiState.value.newlyIssuedSecretKey)
+        assertTrue(vm.uiState.value.isTemporarySession)
+
+        // Dismiss once user saves key
+        vm.dismissNewlyIssuedSecretKey()
+        assertNull(vm.uiState.value.newlyIssuedSecretKey)
+
+        // Non-admin user cannot open ADMIN route or set bucket filter
+        vm.navigateTo(AppRoute.ADMIN)
+        assertEquals(AppRoute.HOME, vm.uiState.value.currentRoute)
+        vm.setBucketFilter("bgmCloud-02")
+        assertNull(vm.uiState.value.selectedBucket)
+
+        // Second redemption -> existing key preserved, not re-issued
+        vm.redeemAvailableTickets()
+        awaitUntil { fakeApi.redeemCallCount == 2 }
+        assertNull(vm.uiState.value.newlyIssuedSecretKey)
+
+        // Sign out / restart -> login with FREE Secret Key restores exact remaining countdown
+        vm.lockForReauthentication(null)
+        assertNull(vm.uiState.value.session)
+        assertFalse(vm.uiState.value.isTemporarySession)
+
+        val now = System.currentTimeMillis()
+        fakeApi.nextSecretAuthResponse = AuthResponse(
+            sessionId = "restored-free-sess",
+            accessToken = "restored-free-tok",
+            refreshToken = "restored-free-ref",
+            userId = "guest-user-1",
+            username = "guest_abc",
+            role = "USER",
+            isActive = true,
+            expiresAtEpochMs = now + 45_000L,
+            serverTimeEpochMs = now,
+            isTemporaryTicketSession = true
+        )
+        vm.loginWithSecretCode("KSK-ABCD-EFGH-IJKL-MNOP-QRST")
+        awaitUntil { vm.uiState.value.session != null }
+        assertTrue(vm.uiState.value.isTemporarySession)
+        assertTrue(vm.uiState.value.canCreateAccount)
+        assertTrue(vm.uiState.value.tempAccessRemainingMs in 40_000L..45_000L)
+
+        // Expired FREE Secret Key (403 FREE_ACCESS_EXPIRED) rejects login with clean message
+        vm.lockForReauthentication(null)
+        fakeApi.nextSecretAuthHttpErrorCode = 403
+        fakeApi.nextSecretAuthErrorJson = "{\"error\":\"FREE access expired\",\"code\":\"FREE_ACCESS_EXPIRED\"}"
+        vm.loginWithSecretCode("KSK-ABCD-EFGH-IJKL-MNOP-QRST")
+        awaitUntil { !vm.uiState.value.authLoading && vm.uiState.value.authError != null }
+        assertNull(vm.uiState.value.session)
+        assertEquals(
+            "Your temporary FREE access has expired. Watch rewarded ads to earn new tickets.",
+            vm.uiState.value.authError
+        )
     }
 }

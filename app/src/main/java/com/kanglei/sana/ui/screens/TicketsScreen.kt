@@ -134,7 +134,7 @@ fun TicketsScreen(
 
         item {
             Text(
-                text = "TICKET HISTORY (SYNCED WITH SERVER · READ ONLY)",
+                text = "RECENT TICKETS",
                 style = MaterialTheme.typography.labelSmall
             )
         }
@@ -224,7 +224,7 @@ private fun TicketHistoryRow(ticket: TicketRecordDto) {
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "${ticket.ticketCodeMasked} · ${ticket.rewardMinutes} MIN",
+                text = "${ticket.rewardMinutes} ${if (ticket.rewardMinutes == 1) "MINUTE" else "MINUTES"}",
                 fontFamily = MonoFontFamily,
                 fontWeight = FontWeight.Bold,
                 fontSize = 12.sp,
@@ -237,7 +237,7 @@ private fun TicketHistoryRow(ticket: TicketRecordDto) {
         }
         Spacer(Modifier.height(2.dp))
         Text(
-            text = "1 AD = 1 MIN · ISSUED: $createdStr",
+            text = "ISSUED: $createdStr",
             fontFamily = MonoFontFamily,
             fontSize = 10.sp,
             color = CrimsonDeep

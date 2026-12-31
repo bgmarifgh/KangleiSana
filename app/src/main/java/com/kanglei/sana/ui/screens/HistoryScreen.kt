@@ -45,6 +45,7 @@ import java.util.Locale
 @Composable
 fun HistoryScreen(
     entries: List<WatchedHistoryEntity>,
+    isAdmin: Boolean = false,
     onReplayVideo: (String) -> Unit,
     onClearHistory: () -> Unit
 ) {
@@ -136,8 +137,13 @@ fun HistoryScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                val meta = buildList {
+                                    if (isAdmin && item.storageProject.isNotBlank()) add(item.storageProject)
+                                    add("${formatDuration(item.progressMs)} / ${formatDuration(item.durationMs)}")
+                                    add("x${item.watchCount}")
+                                }.joinToString(" · ")
                                 Text(
-                                    text = "${item.storageProject} · ${formatDuration(item.progressMs)} / ${formatDuration(item.durationMs)} · x${item.watchCount}",
+                                    text = meta,
                                     fontFamily = MonoFontFamily,
                                     fontSize = 10.sp,
                                     color = CrimsonDeep
@@ -170,10 +176,12 @@ fun HistoryScreen(
                         Spacer(Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             StateChip(label = "WATCHED", filled = false)
-                            StateChip(
-                                label = if (item.syncedToBackend) "SYNCED" else "LOCAL",
-                                filled = false
-                            )
+                            if (isAdmin) {
+                                StateChip(
+                                    label = if (item.syncedToBackend) "SYNCED" else "LOCAL",
+                                    filled = false
+                                )
+                            }
                         }
                     }
                 }

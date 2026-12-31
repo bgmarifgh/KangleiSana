@@ -128,7 +128,8 @@ data class MainUiState(
     val freeAccessDiagnostic: String? = null,
     val isTemporarySession: Boolean = false,
     val tempAccessRemainingMs: Long = 0L,
-    val canCreateAccount: Boolean = false
+    val canCreateAccount: Boolean = false,
+    val newlyIssuedSecretKey: String? = null
 ) {
     val resolvedOwnerContactDestination: String?
         get() = publicConfig?.ownerContactDestination?.takeIf { it.isNotBlank() }
@@ -381,9 +382,13 @@ class MainViewModel(
         _uiState.update { it.copy(registerError = null, registerStatus = null) }
     }
 
+    fun dismissNewlyIssuedSecretKey() {
+        _uiState.update { it.copy(newlyIssuedSecretKey = null) }
+    }
+
     fun startFreeAccessBatch(packageId: String) {
         if (!repository.isBackendConfigured) {
-            _uiState.update { it.copy(freeAccessError = "BGMCloud backend URL is not configured.") }
+            _uiState.update { it.copy(freeAccessError = "Service is currently unavailable.") }
             return
         }
         viewModelScope.launch {
@@ -658,9 +663,11 @@ class MainViewModel(
                         )
                     }
                     startTempAccessCountdown(deadline)
+                    val issuedKey = redeemed.issuedSecretKey?.takeIf { redeemed.secretKeyIssuedNow && it.isNotBlank() }
                     _uiState.update { state ->
                         state.copy(
                             freeAccessLoading = false,
+                            activeBatch = null,
                             freeAccessStatus = null,
                             freeAccessError = null,
                             freeAccessDiagnostic = null,
@@ -669,6 +676,7 @@ class MainViewModel(
                             isTemporarySession = true,
                             tempAccessRemainingMs = deadline.remainingMs(),
                             canCreateAccount = true,
+                            newlyIssuedSecretKey = issuedKey ?: state.newlyIssuedSecretKey,
                             registerError = null,
                             registerStatus = null
                         )
@@ -721,9 +729,11 @@ class MainViewModel(
                         )
                     }
                     startTempAccessCountdown(deadline)
-                    _uiState.update {
-                        it.copy(
+                    val issuedKey = redeemed.issuedSecretKey?.takeIf { redeemed.secretKeyIssuedNow && it.isNotBlank() }
+                    _uiState.update { state ->
+                        state.copy(
                             freeAccessLoading = false,
+                            activeBatch = null,
                             freeAccessStatus = null,
                             freeAccessError = null,
                             freeAccessDiagnostic = null,
@@ -731,6 +741,7 @@ class MainViewModel(
                             isTemporarySession = true,
                             tempAccessRemainingMs = deadline.remainingMs(),
                             canCreateAccount = true,
+                            newlyIssuedSecretKey = issuedKey ?: state.newlyIssuedSecretKey,
                             registerError = null,
                             registerStatus = null
                         )
@@ -742,8 +753,8 @@ class MainViewModel(
                     _uiState.update {
                         it.copy(
                             freeAccessLoading = false,
-                            freeAccessError = res.message,
-                            freeAccessDiagnostic = res.diagnostic?.formatSafe()
+                            freeAccessError = formatSafeFreeAccessUserError(res, "redeem"),
+                            freeAccessDiagnostic = null
                         )
                     }
                 }
@@ -791,7 +802,47 @@ class MainViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(authLoading = true, authError = null, canCreateAccount = false, isTemporarySession = false) }
             when (val result = repository.loginWithSecretCode(code)) {
-                is RepoResult.Success -> onAuthenticated(result.data)
+                is RepoResult.Success -> {
+                    val session = result.data
+                    if (session.isTemporaryTicketSession) {
+                        val serverNow = if (session.serverTimeEpochMs > 0L) {
+                            session.serverTimeEpochMs
+                        } else {
+                            System.currentTimeMillis()
+                        }
+                        val remainingMs = (session.expiresAtEpochMs - serverNow).coerceAtLeast(0L)
+                        if (remainingMs <= 0L) {
+                            lockForReauthentication(
+                                reason = "Your temporary FREE access has expired. Watch rewarded ads to earn new tickets."
+                            )
+                            return@launch
+                        }
+                        val rewardMinutes = ((remainingMs + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
+                        val deadline = AccessTimerClock.createDeadline(
+                            expiresAtEpochMs = session.expiresAtEpochMs,
+                            serverTimeEpochMs = serverNow,
+                            rewardMinutes = rewardMinutes,
+                            nowElapsedRealtimeMs = SystemClock.elapsedRealtime()
+                        )
+                        runCatching {
+                            deviceIdStore?.saveActiveTicketDeadline(
+                                serverExpiresAtEpochMs = session.expiresAtEpochMs,
+                                serverTimeAtSyncEpochMs = serverNow,
+                                rewardMinutes = rewardMinutes
+                            )
+                        }
+                        startTempAccessCountdown(deadline)
+                        _uiState.update {
+                            it.copy(
+                                isTemporarySession = true,
+                                tempAccessRemainingMs = deadline.remainingMs(),
+                                canCreateAccount = true,
+                                newlyIssuedSecretKey = null
+                            )
+                        }
+                    }
+                    onAuthenticated(session)
+                }
                 is RepoResult.Failure -> {
                     _uiState.update { it.copy(authLoading = false, authError = result.message) }
                 }
@@ -842,12 +893,13 @@ class MainViewModel(
         val targetVideoId = saved.videoId
 
         // Apply base navigation & catalogue filters first while keeping user locked out of stale video player
+        val safeBucket = if (session.isAdmin) saved.catalogBucket else null
         _uiState.update {
             it.copy(
                 session = session,
                 authLoading = false,
                 authError = null,
-                selectedBucket = saved.catalogBucket,
+                selectedBucket = safeBucket,
                 searchQuery = saved.catalogSearchQuery,
                 catalogScrollIndex = saved.catalogScrollIndex,
                 catalogScrollOffsetPx = saved.catalogScrollOffsetPx,
@@ -991,7 +1043,8 @@ class MainViewModel(
                 pendingFeedRestore = null,
                 isTemporarySession = false,
                 tempAccessRemainingMs = 0L,
-                canCreateAccount = false
+                canCreateAccount = false,
+                newlyIssuedSecretKey = null
             )
         }
         if (hadSession) {
@@ -1137,6 +1190,9 @@ class MainViewModel(
     }
 
     fun navigateTo(route: AppRoute) {
+        if (route == AppRoute.ADMIN && _uiState.value.session?.isAdmin != true) {
+            return
+        }
         if (route != AppRoute.FEED) {
             clearLivePlaybackVideo()
         }
@@ -1204,9 +1260,10 @@ class MainViewModel(
     }
 
     fun setBucketFilter(bucket: String?) {
+        val safeBucket = if (_uiState.value.session?.isAdmin == true) bucket else null
         _uiState.update {
             it.copy(
-                selectedBucket = bucket,
+                selectedBucket = safeBucket,
                 catalogScrollIndex = 0,
                 catalogScrollOffsetPx = 0,
                 catalogPage = 1,
@@ -1371,7 +1428,7 @@ class MainViewModel(
 
     fun saveVideoExplicitly(video: CachedVideoEntity) {
         if (!controls.value.offlineSaveEnabled) {
-            _uiState.update { it.copy(statusBanner = "Offline saving is disabled by administrator.") }
+            _uiState.update { it.copy(statusBanner = "Offline saving is currently unavailable.") }
             return
         }
         viewModelScope.launch {
@@ -1391,7 +1448,7 @@ class MainViewModel(
                         it.copy(
                             savingProgress = it.savingProgress - video.id,
                             rewardToken = null,
-                            statusBanner = "Saved encrypted offline copy."
+                            statusBanner = "Saved for offline playback."
                         )
                     }
                 }
@@ -1414,7 +1471,7 @@ class MainViewModel(
     fun deleteSaved(videoId: String) {
         viewModelScope.launch {
             repository.deleteSavedVideo(videoId)
-            _uiState.update { it.copy(statusBanner = "Encrypted offline copy deleted.") }
+            _uiState.update { it.copy(statusBanner = "Offline copy deleted.") }
         }
     }
 

@@ -29,9 +29,13 @@ export interface BucketConfig {
   envPrefix: string;
   bucket: string;
   region: string;
+  explicitRegion: boolean;
   endpoint: string;
+  forcePathStyle: boolean;
+  explicitForcePathStyle: boolean;
   accessKeyId: string;
   secretAccessKey: string;
+  sessionToken?: string;
 }
 
 export interface StorageProjectStatus {
@@ -161,21 +165,31 @@ export function validateObjectKey(key: string): string {
 }
 
 function sanitizeEnvSecret(raw: string | undefined): string {
-  const trimmed = raw?.trim() ?? "";
-  if (
-    trimmed.length >= 2 &&
-    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  let current = (raw ?? "").replace(/[\r\n]+/g, "").trim();
+  while (
+    current.length >= 2 &&
+    ((current.startsWith('"') && current.endsWith('"')) ||
+      (current.startsWith("'") && current.endsWith("'")))
   ) {
-    return trimmed.slice(1, -1).trim();
+    current = current.slice(1, -1).trim();
   }
-  return trimmed;
+  return current;
+}
+
+function parseOptionalBooleanEnv(raw: string | undefined): boolean | null {
+  const clean = sanitizeEnvSecret(raw).toLowerCase();
+  if (!clean) return null;
+  if (clean === "true" || clean === "1" || clean === "yes") return true;
+  if (clean === "false" || clean === "0" || clean === "no") return false;
+  return null;
 }
 
 /**
  * Validates configured S3 endpoint URLs: requires HTTPS and rejects local/private/metadata IPs.
+ * When `bucketHint` is supplied and the endpoint pathname ends with `/<bucketHint>`, strips the
+ * redundant bucket suffix so path-style S3 signing never doubles `/<bucket>/<bucket>/<key>`.
  */
-export function validateStorageEndpoint(rawEndpoint: string): string {
+export function validateStorageEndpoint(rawEndpoint: string, bucketHint?: string): string {
   const clean = sanitizeEnvSecret(rawEndpoint);
   let parsed: URL;
   try {
@@ -198,6 +212,17 @@ export function validateStorageEndpoint(rawEndpoint: string): string {
   ) {
     throw new Error("Configured S3 endpoint host is not permitted");
   }
+  parsed.search = "";
+  parsed.hash = "";
+  const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+  if (bucketHint) {
+    const cleanBucket = bucketHint.trim().replace(/^\/+|\/+$/g, "");
+    if (cleanBucket && normalizedPath.toLowerCase() === `/${cleanBucket.toLowerCase()}`) {
+      parsed.pathname = "/";
+      return parsed.toString().replace(/\/+$/, "");
+    }
+  }
+  parsed.pathname = normalizedPath || "/";
   return parsed.toString().replace(/\/+$/, "");
 }
 
@@ -276,33 +301,100 @@ export function inferVideoMimeType(objectKey: string, headerContentType?: string
   return null;
 }
 
-function resolveProjectRegion(prefix: string, endpoint: string, env: NodeJS.ProcessEnv): string {
+function resolveProjectRegion(
+  prefix: string,
+  endpoint: string,
+  env: NodeJS.ProcessEnv
+): { region: string; explicitRegion: boolean } {
   const explicit = sanitizeEnvSecret(env[`${prefix}_REGION`]);
-  if (explicit) return explicit;
+  if (explicit) {
+    return { region: explicit, explicitRegion: true };
+  }
   if (endpoint) {
-    const awsRegionMatch = endpoint.match(/\.s3[.-]([a-z]{2}(?:-[a-z]+)+-\d+)\.amazonaws\.com/i);
-    if (awsRegionMatch?.[1]) {
-      return awsRegionMatch[1].toLowerCase();
+    let host = "";
+    try {
+      host = new URL(endpoint).hostname.toLowerCase();
+    } catch {
+      host = endpoint.toLowerCase();
+    }
+    // Cloudflare R2 and Google Cloud Storage S3-interop require 'auto' unless overridden
+    if (host.endsWith(".r2.cloudflarestorage.com") || host === "storage.googleapis.com") {
+      return { region: "auto", explicitRegion: false };
+    }
+    // AWS S3 global / accelerate endpoints use us-east-1
+    if (host === "s3.amazonaws.com" || host === "s3-accelerate.amazonaws.com") {
+      return { region: "us-east-1", explicitRegion: false };
+    }
+    // AWS regional / dualstack / FIPS / China / GovCloud endpoints
+    const awsMatch = host.match(
+      /(?:^|\.)s3(?:[-.](?:dualstack|fips|accelerate))?[.-]([a-z]{2}(?:-[a-z]+)+-\d+)\.amazonaws\.com(?:\.cn)?$/i
+    );
+    if (awsMatch?.[1]) {
+      return { region: awsMatch[1].toLowerCase(), explicitRegion: false };
+    }
+    // Backblaze B2 (s3.us-west-004.backblazeb2.com), Wasabi (s3.ap-northeast-1.wasabisys.com)
+    const b2OrWasabiMatch = host.match(/^s3\.(?:[a-z]+\.)?([a-z0-9-]+)\.(?:backblazeb2|wasabisys)\.com$/i);
+    if (b2OrWasabiMatch?.[1]) {
+      return { region: b2OrWasabiMatch[1].toLowerCase(), explicitRegion: false };
+    }
+    // DigitalOcean Spaces, Vultr, Linode, Contabo, Scaleway, Aliyun OSS, Supabase Storage
+    const providerMatch =
+      host.match(/(?:^|\.)([a-z]{2,4}-[a-z0-9-]+)\.(?:digitaloceanspaces|linodeobjects|vultrobjects)\.com$/i) ??
+      host.match(/^([a-z]{2,3}[0-9]?)\.contabostorage\.com$/i) ??
+      host.match(/^s3\.([a-z-]+)\.scw\.cloud$/i) ??
+      host.match(/^oss-([a-z0-9-]+)\.aliyuncs\.com$/i) ??
+      host.match(/^([a-z]{2}(?:-[a-z]+)+-\d+)\.storage\.supabase\.co$/i);
+    if (providerMatch?.[1]) {
+      return { region: providerMatch[1].toLowerCase(), explicitRegion: false };
     }
   }
-  return STORAGE_REGION;
+  return { region: STORAGE_REGION, explicitRegion: false };
+}
+
+function resolveForcePathStyle(
+  prefix: string,
+  endpoint: string,
+  bucket: string,
+  env: NodeJS.ProcessEnv
+): { forcePathStyle: boolean; explicitForcePathStyle: boolean } {
+  const explicit = parseOptionalBooleanEnv(env[`${prefix}_FORCE_PATH_STYLE`]);
+  if (explicit !== null) {
+    return { forcePathStyle: explicit, explicitForcePathStyle: true };
+  }
+  try {
+    const host = new URL(endpoint).hostname.toLowerCase();
+    const bucketPrefix = `${bucket.trim().toLowerCase()}.`;
+    if (bucketPrefix.length > 1 && host.startsWith(bucketPrefix)) {
+      return { forcePathStyle: false, explicitForcePathStyle: false };
+    }
+  } catch {
+    // fallback to path style
+  }
+  return { forcePathStyle: true, explicitForcePathStyle: false };
 }
 
 function loadConfig(id: StorageProjectId, prefix: string, env: NodeJS.ProcessEnv): BucketConfig | null {
   const endpointRaw = sanitizeEnvSecret(env[`${prefix}_ENDPOINT`]);
   const accessKeyId = sanitizeEnvSecret(env[`${prefix}_ACCESS_KEY_ID`]);
   const secretAccessKey = sanitizeEnvSecret(env[`${prefix}_SECRET_ACCESS_KEY`]);
+  const sessionToken = sanitizeEnvSecret(env[`${prefix}_SESSION_TOKEN`]);
   const bucket = sanitizeEnvSecret(env[`${prefix}_BUCKET`]) || DEFAULT_ARCHIVE_BUCKET;
   if (!endpointRaw || !accessKeyId || !secretAccessKey) return null;
-  const endpoint = validateStorageEndpoint(endpointRaw);
+  const endpoint = validateStorageEndpoint(endpointRaw, bucket);
+  const { region, explicitRegion } = resolveProjectRegion(prefix, endpoint, env);
+  const { forcePathStyle, explicitForcePathStyle } = resolveForcePathStyle(prefix, endpoint, bucket, env);
   return {
     id,
     envPrefix: prefix,
     bucket,
-    region: resolveProjectRegion(prefix, endpoint, env),
+    region,
+    explicitRegion,
     endpoint,
+    forcePathStyle,
+    explicitForcePathStyle,
     accessKeyId,
     secretAccessKey,
+    ...(sessionToken ? { sessionToken } : {}),
   };
 }
 
@@ -310,17 +402,35 @@ interface ParsedS3Error {
   httpStatus: number | null;
   storageErrorCode: string | null;
   serverDateMs: number | null;
+  hintRegion: string | null;
   message: string;
+}
+
+function getHeaderCaseInsensitive(headers: Record<string, string>, name: string): string | undefined {
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target && typeof v === "string") {
+      return v;
+    }
+  }
+  return undefined;
 }
 
 function parseS3Error(err: unknown): ParsedS3Error {
   if (!err || typeof err !== "object") {
-    return { httpStatus: null, storageErrorCode: null, serverDateMs: null, message: "Unknown storage error" };
+    return {
+      httpStatus: null,
+      storageErrorCode: null,
+      serverDateMs: null,
+      hintRegion: null,
+      message: "Unknown storage error",
+    };
   }
   const obj = err as {
     name?: unknown;
     Code?: unknown;
     code?: unknown;
+    Region?: unknown;
     message?: unknown;
     ServerTime?: unknown;
     $metadata?: { httpStatusCode?: number; httpHeaders?: Record<string, string> };
@@ -339,8 +449,8 @@ function parseS3Error(err: unknown): ParsedS3Error {
 
   const headers = obj.$metadata?.httpHeaders ?? obj.$response?.headers ?? {};
   let serverDateMs: number | null = null;
-  const headerDate = headers.date ?? headers.Date;
-  if (typeof headerDate === "string" && headerDate.trim()) {
+  const headerDate = getHeaderCaseInsensitive(headers, "date");
+  if (headerDate && headerDate.trim()) {
     const parsed = Date.parse(headerDate);
     if (Number.isFinite(parsed)) serverDateMs = parsed;
   } else if (typeof obj.ServerTime === "string" && obj.ServerTime.trim()) {
@@ -348,11 +458,19 @@ function parseS3Error(err: unknown): ParsedS3Error {
     if (Number.isFinite(parsed)) serverDateMs = parsed;
   }
 
+  const message =
+    typeof obj.message === "string" && obj.message.trim() ? obj.message.trim() : "Storage error";
+  const headerRegion = getHeaderCaseInsensitive(headers, "x-amz-bucket-region")?.trim() || null;
+  const bodyRegion = typeof obj.Region === "string" && obj.Region.trim() ? obj.Region.trim() : null;
+  const expectingMatch = message.match(/expecting ['"]([a-z0-9-]+)['"]/i);
+  const hintRegion = headerRegion || bodyRegion || expectingMatch?.[1]?.trim() || null;
+
   return {
     httpStatus,
     storageErrorCode: rawCode,
     serverDateMs,
-    message: typeof obj.message === "string" && obj.message.trim() ? obj.message.trim() : "Storage error",
+    hintRegion,
+    message,
   };
 }
 
@@ -436,7 +554,11 @@ function toStorageAccessError(
       }
     );
   }
-  if (codeLower === "signaturedoesnotmatch") {
+  if (
+    codeLower === "signaturedoesnotmatch" ||
+    codeLower === "authorizationheadermalformed" ||
+    codeLower === "invalidrequest" && parsed.message.toLowerCase().includes("signature")
+  ) {
     return new StorageAccessError(
       `Storage request signature rejected for ${project}. Verify secret key, region, and endpoint.`,
       502,
@@ -516,13 +638,14 @@ export function createS3StorageService(
     return new S3Client({
       region: cfg.region,
       endpoint: cfg.endpoint,
-      forcePathStyle: true,
+      forcePathStyle: cfg.forcePathStyle,
       requestChecksumCalculation: "WHEN_REQUIRED",
       responseChecksumValidation: "WHEN_REQUIRED",
       systemClockOffset,
       credentials: {
         accessKeyId: cfg.accessKeyId,
         secretAccessKey: cfg.secretAccessKey,
+        ...(cfg.sessionToken ? { sessionToken: cfg.sessionToken } : {}),
       },
     });
   }
@@ -618,6 +741,133 @@ export function createS3StorageService(
     return { adjusted: true, skewMs };
   }
 
+  function isSignatureOrAddressingError(parsed: ParsedS3Error): boolean {
+    const codeLower = (parsed.storageErrorCode ?? "").toLowerCase();
+    return (
+      codeLower === "signaturedoesnotmatch" ||
+      codeLower === "authorizationheadermalformed" ||
+      codeLower === "invalidaccesskeyid" && Boolean(parsed.hintRegion) ||
+      Boolean(parsed.hintRegion)
+    );
+  }
+
+  async function tryAdaptiveSigningRecovery(
+    project: StorageProjectId,
+    targetBucket: string,
+    safeKey: string,
+    bucketMismatch: boolean,
+    initialError: ParsedS3Error
+  ): Promise<ArchiveObjectHead | null> {
+    if (clientFactory) return null;
+    const entry = getClient(project);
+    const baseCfg = entry.cfg;
+
+    const regionCandidates: string[] = [];
+    const addRegion = (r: string | null | undefined) => {
+      const clean = r?.trim();
+      if (clean && !regionCandidates.includes(clean)) {
+        regionCandidates.push(clean);
+      }
+    };
+    if (!baseCfg.explicitRegion || initialError.hintRegion) {
+      addRegion(initialError.hintRegion);
+      addRegion(baseCfg.region);
+      addRegion("auto");
+      addRegion("us-east-1");
+      addRegion("ap-southeast-1");
+      addRegion("eu-central-1");
+      addRegion("us-west-2");
+    } else {
+      addRegion(baseCfg.region);
+    }
+
+    const pathStyleCandidates: boolean[] = baseCfg.explicitForcePathStyle
+      ? [baseCfg.forcePathStyle]
+      : [baseCfg.forcePathStyle, !baseCfg.forcePathStyle];
+
+    for (const forcePathStyleCandidate of pathStyleCandidates) {
+      for (const regionCandidate of regionCandidates) {
+        if (
+          regionCandidate === baseCfg.region &&
+          forcePathStyleCandidate === baseCfg.forcePathStyle
+        ) {
+          continue;
+        }
+        const candidateCfg: BucketConfig = {
+          ...baseCfg,
+          region: regionCandidate,
+          forcePathStyle: forcePathStyleCandidate,
+        };
+        const candidateClient = buildClient(candidateCfg, entry.clockOffsetMs);
+        try {
+          const headRes = await candidateClient.send(
+            new HeadObjectCommand({ Bucket: targetBucket, Key: safeKey })
+          );
+          entry.cfg = candidateCfg;
+          entry.client = candidateClient;
+          console.info(
+            JSON.stringify({
+              event: "storage_signing_recovered",
+              project,
+              stage: "head_object",
+              resolvedRegion: regionCandidate,
+              resolvedForcePathStyle: forcePathStyleCandidate,
+            })
+          );
+          return {
+            project,
+            bucket: targetBucket,
+            key: safeKey,
+            sizeBytes: Number(headRes.ContentLength ?? 0),
+            contentType: headRes.ContentType ?? null,
+            lastModifiedEpochMs: headRes.LastModified ? headRes.LastModified.getTime() : null,
+            etag: headRes.ETag ?? null,
+            probeStage: "head_object",
+            clockSkewMs: getEffectiveClockOffsetMs(entry) || null,
+            bucketFallbackUsed: bucketMismatch,
+          };
+        } catch {
+          try {
+            const getRes = await candidateClient.send(
+              new GetObjectCommand({
+                Bucket: targetBucket,
+                Key: safeKey,
+                Range: "bytes=0-0",
+              })
+            );
+            await closeBodyStream(getRes.Body);
+            entry.cfg = candidateCfg;
+            entry.client = candidateClient;
+            console.info(
+              JSON.stringify({
+                event: "storage_signing_recovered",
+                project,
+                stage: "range_get_probe",
+                resolvedRegion: regionCandidate,
+                resolvedForcePathStyle: forcePathStyleCandidate,
+              })
+            );
+            return {
+              project,
+              bucket: targetBucket,
+              key: safeKey,
+              sizeBytes: parseTotalBytesFromContentRange(getRes.ContentRange, getRes.ContentLength),
+              contentType: getRes.ContentType ?? null,
+              lastModifiedEpochMs: getRes.LastModified ? getRes.LastModified.getTime() : null,
+              etag: getRes.ETag ?? null,
+              probeStage: "range_get_probe",
+              clockSkewMs: getEffectiveClockOffsetMs(entry) || null,
+              bucketFallbackUsed: bucketMismatch,
+            };
+          } catch {
+            // Try next candidate
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   async function probeSingleBucket(
     project: StorageProjectId,
     targetBucket: string,
@@ -671,9 +921,8 @@ export function createS3StorageService(
           headErr = parseS3Error(retryErr);
         }
       }
-      // If HEAD explicitly returned 404 NotFound/NoSuchKey, verify with Range GET only if 403/405/501/skew;
-      // otherwise throw 404 immediately.
-      if (headErr.httpStatus === 404) {
+      // If HEAD explicitly returned 404 NotFound/NoSuchKey, throw 404 immediately.
+      if (headErr.httpStatus === 404 && !isSignatureOrAddressingError(headErr)) {
         throw toStorageAccessError(
           "head_object",
           project,
@@ -735,6 +984,20 @@ export function createS3StorageService(
           parsed = parseS3Error(retryRangeErr);
         }
       }
+
+      if (isSignatureOrAddressingError(parsed) || (headErr && isSignatureOrAddressingError(headErr))) {
+        const recovered = await tryAdaptiveSigningRecovery(
+          project,
+          targetBucket,
+          safeKey,
+          bucketMismatch,
+          parsed.hintRegion ? parsed : (headErr ?? parsed)
+        );
+        if (recovered) {
+          return recovered;
+        }
+      }
+
       throw toStorageAccessError(
         "range_get_probe",
         project,
@@ -748,15 +1011,29 @@ export function createS3StorageService(
   return {
     getStorageStatus(): StorageProjectStatus[] {
       return PROJECTS.map(({ id, envPrefix }) => {
+        const cached = clients.get(id);
+        if (cached) {
+          return {
+            project: id,
+            configured: true,
+            bucket: cached.cfg.bucket,
+            region: cached.cfg.region,
+            forcePathStyle: cached.cfg.forcePathStyle,
+            accessMode: "READ_ONLY",
+          };
+        }
         let configured = false;
         let bucket = sanitizeEnvSecret(env[`${envPrefix}_BUCKET`]) || DEFAULT_ARCHIVE_BUCKET;
-        let region = resolveProjectRegion(envPrefix, sanitizeEnvSecret(env[`${envPrefix}_ENDPOINT`]), env);
+        const endpoint = sanitizeEnvSecret(env[`${envPrefix}_ENDPOINT`]);
+        let region = resolveProjectRegion(envPrefix, endpoint, env).region;
+        let forcePathStyle = resolveForcePathStyle(envPrefix, endpoint, bucket, env).forcePathStyle;
         try {
           const cfg = loadConfig(id, envPrefix, env);
           configured = cfg !== null;
           if (cfg) {
             bucket = cfg.bucket;
             region = cfg.region;
+            forcePathStyle = cfg.forcePathStyle;
           }
         } catch {
           configured = false;
@@ -766,7 +1043,7 @@ export function createS3StorageService(
           configured,
           bucket,
           region,
-          forcePathStyle: true,
+          forcePathStyle,
           accessMode: "READ_ONLY",
         };
       });

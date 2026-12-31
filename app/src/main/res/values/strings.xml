@@ -8,8 +8,8 @@
     <string name="auth_password_label">PASSWORD</string>
     <string name="auth_secret_code_label">ACCESS CODE</string>
     <string name="auth_submit">ENTER</string>
-    <string name="auth_backend_unconfigured">BGMCLOUD API NOT CONFIGURED</string>
-    <string name="auth_backend_unconfigured_detail">Set BGMCLOUD_API_BASE_URL in .env / Secrets. Connection cannot succeed until configured.</string>
+    <string name="auth_backend_unconfigured">SERVICE UNAVAILABLE</string>
+    <string name="auth_backend_unconfigured_detail">Unable to connect right now. Please try again in a moment.</string>
     <string name="nav_home">HOME</string>
     <string name="nav_feed">FEED</string>
     <string name="nav_history">WATCHED</string>

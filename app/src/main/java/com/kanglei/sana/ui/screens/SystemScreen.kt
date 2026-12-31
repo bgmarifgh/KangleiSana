@@ -46,6 +46,15 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import com.kanglei.sana.core.security.AccessTimerClock
+
 @Composable
 fun SystemScreen(
     session: StoredSession?,
@@ -53,9 +62,15 @@ fun SystemScreen(
     readiness: ConfigReadiness,
     unityStatus: String,
     unityDiagnostics: UnityAdsDiagnostics = UnityAdsDiagnostics(),
+    isTemporarySession: Boolean = false,
+    tempAccessRemainingMs: Long = 0L,
+    newlyIssuedSecretKey: String? = null,
+    onDismissSecretKey: () -> Unit = {},
     onRetryBanner: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
+    val isAdmin = session?.isAdmin == true
+    val context = LocalContext.current
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(unityDiagnostics.nextBannerRetryEpochMs) {
         if (unityDiagnostics.nextBannerRetryEpochMs > 0L) {
@@ -77,14 +92,16 @@ fun SystemScreen(
     ) {
         item {
             Text(
-                text = "SYSTEM",
+                text = if (isAdmin) "SYSTEM" else "ACCOUNT",
                 style = MaterialTheme.typography.headlineMedium,
                 letterSpacing = 3.sp
             )
-            Text(
-                text = "COM.KANGLEI.SANA · MIN API 29",
-                style = MaterialTheme.typography.labelSmall
-            )
+            if (isAdmin) {
+                Text(
+                    text = "COM.KANGLEI.SANA · MIN API 29",
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
         }
 
         item {
@@ -93,29 +110,51 @@ fun SystemScreen(
                     .fillMaxWidth()
                     .border(1.dp, CrimsonDeep)
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("SESSION", style = MaterialTheme.typography.labelLarge)
+                Text(if (isAdmin) "SESSION" else "ACCESS STATUS", style = MaterialTheme.typography.labelLarge)
                 if (session != null) {
-                    Text(
-                        text = "USER: ${session.username} (${session.role})",
-                        fontFamily = MonoFontFamily,
-                        fontSize = 11.sp,
-                        color = CrimsonDeep
-                    )
-                    Text(
-                        text = "SESSION: ${session.sessionId.take(12)}...",
-                        fontFamily = MonoFontFamily,
-                        fontSize = 11.sp,
-                        color = CrimsonDeep
-                    )
-                    Text(
-                        text = "EXPIRES IN: ${formatRemaining(session.expiresAtEpochMs)}",
-                        fontFamily = MonoFontFamily,
-                        fontSize = 11.sp,
-                        color = CrimsonDeep
-                    )
-                    Spacer(Modifier.height(6.dp))
+                    if (isAdmin) {
+                        Text(
+                            text = "USER: ${session.username} (${session.role})",
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            color = CrimsonDeep
+                        )
+                        Text(
+                            text = "SESSION: ${session.sessionId.take(12)}...",
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            color = CrimsonDeep
+                        )
+                        Text(
+                            text = "EXPIRES IN: ${formatRemaining(session.expiresAtEpochMs)}",
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            color = CrimsonDeep
+                        )
+                    } else {
+                        val isFreeGuest = isTemporarySession || session.isTemporaryTicketSession
+                        Text(
+                            text = if (isFreeGuest) "MODE: FREE ACCESS" else "ACCOUNT: ${session.username}",
+                            fontFamily = MonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            color = CrimsonDeep
+                        )
+                        val remainingText = if (isFreeGuest && tempAccessRemainingMs > 0L) {
+                            AccessTimerClock.formatCountdown(tempAccessRemainingMs)
+                        } else {
+                            formatRemaining(session.expiresAtEpochMs)
+                        }
+                        Text(
+                            text = "REMAINING ACCESS: $remainingText",
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            color = CrimsonDeep
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
                     CrimsonActionButton(
                         label = stringResource(R.string.action_sign_out),
                         icon = Icons.AutoMirrored.Filled.Logout,
@@ -129,6 +168,91 @@ fun SystemScreen(
                 }
             }
         }
+
+        if (!isAdmin && !newlyIssuedSecretKey.isNullOrBlank()) {
+            item {
+                var copied by remember(newlyIssuedSecretKey) { mutableStateOf(false) }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.5.dp, CrimsonDeep)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Key,
+                            contentDescription = "Your Secret Key",
+                            tint = CrimsonDeep
+                        )
+                        Text(
+                            text = "YOUR SECRET KEY (SAVE NOW)",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                    Text(
+                        text = newlyIssuedSecretKey,
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        letterSpacing = 1.2.sp,
+                        color = CrimsonDeep,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, CrimsonDeep)
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    )
+                    Text(
+                        text = "Save this Secret Key now. Use it in the KEY tab to log back in while your temporary access time remains. It will not be shown again.",
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CrimsonActionButton(
+                            label = if (copied) "COPIED" else "COPY SECRET KEY",
+                            icon = Icons.Default.ContentCopy,
+                            filled = true,
+                            onClick = {
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(ClipData.newPlainText("KangleiSana Secret Key", newlyIssuedSecretKey))
+                                copied = true
+                            },
+                            modifier = Modifier.weight(1f),
+                            testTag = "system_copy_secret_key_button"
+                        )
+                        CrimsonActionButton(
+                            label = "DONE",
+                            filled = false,
+                            onClick = onDismissSecretKey,
+                            testTag = "system_dismiss_secret_key_button"
+                        )
+                    }
+                }
+            }
+        } else if (!isAdmin && (isTemporarySession || session?.isTemporaryTicketSession == true)) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, CrimsonDeep)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("SECRET KEY", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        text = "Use your saved Secret Key on the launch screen (KEY tab) to sign back in while your temporary access remains active.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            }
+        }
+
+        if (isAdmin) {
 
         item {
             Column(
@@ -318,6 +442,7 @@ fun SystemScreen(
                     style = MaterialTheme.typography.labelSmall
                 )
             }
+        }
         }
     }
 }

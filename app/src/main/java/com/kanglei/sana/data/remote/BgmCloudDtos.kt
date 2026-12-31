@@ -27,7 +27,9 @@ data class AuthResponse(
     val username: String,
     val role: String,
     val isActive: Boolean,
-    val expiresAtEpochMs: Long
+    val expiresAtEpochMs: Long,
+    val serverTimeEpochMs: Long = 0L,
+    val isTemporaryTicketSession: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)
@@ -59,8 +61,8 @@ data class BackendControlsDto(
 data class VideoItemDto(
     val id: String,
     val title: String,
-    val storageProject: String,
-    val bucketName: String,
+    val storageProject: String = "",
+    val bucketName: String = "",
     val objectKey: String,
     val durationMs: Long,
     val sizeBytes: Long,
@@ -86,7 +88,7 @@ data class CatalogResponse(
 data class StreamUrlResponse(
     val videoId: String,
     val signedUrl: String,
-    val storageProject: String,
+    val storageProject: String = "",
     val expiresAtEpochMs: Long,
     val contentType: String? = null,
     val mediaKind: String? = null,
@@ -103,7 +105,7 @@ data class WatchedUpdateRequest(
 data class WatchedEntryDto(
     val videoId: String,
     val title: String,
-    val storageProject: String,
+    val storageProject: String = "",
     val durationMs: Long,
     val progressMs: Long,
     val watchCount: Int,
@@ -120,7 +122,7 @@ data class OfflineAuthorizeResponse(
     val videoId: String,
     val signedDownloadUrl: String,
     val expiresAtEpochMs: Long,
-    val storageProject: String
+    val storageProject: String = ""
 )
 
 @JsonClass(generateAdapter = true)
@@ -137,13 +139,22 @@ data class RewardVerifyResponse(
 )
 
 @JsonClass(generateAdapter = true)
+data class StorageProjectStatusDto(
+    val project: String,
+    val bucket: String = "",
+    val configured: Boolean = false,
+    val region: String = ""
+)
+
+@JsonClass(generateAdapter = true)
 data class AdminOverviewResponse(
     val totalVerified: Int,
     val totalUnavailable: Int,
     val bucketCounts: Map<String, Int>,
     val activeUsers: Int,
     val activeSessions: Int,
-    val controls: BackendControlsDto
+    val controls: BackendControlsDto,
+    val storage: List<StorageProjectStatusDto> = emptyList()
 )
 
 @JsonClass(generateAdapter = true)
@@ -276,7 +287,10 @@ data class RedeemTicketResponse(
     val serverTimeEpochMs: Long = 0L,
     val isTemporaryTicketSession: Boolean = true,
     val redeemedTicketId: String,
-    val rewardMinutes: Int
+    val rewardMinutes: Int,
+    val issuedSecretKey: String? = null,
+    val secretKeyIssuedNow: Boolean = false,
+    val hasExistingSecretKey: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)
@@ -349,6 +363,9 @@ data class RedeemAvailableTicketsResponse(
     val redeemedTicketIds: List<String> = emptyList(),
     val redeemedCount: Int = 1,
     val rewardMinutes: Int,
-    val summary: TicketSummaryDto = TicketSummaryDto()
+    val summary: TicketSummaryDto = TicketSummaryDto(),
+    val issuedSecretKey: String? = null,
+    val secretKeyIssuedNow: Boolean = false,
+    val hasExistingSecretKey: Boolean = false
 )
 

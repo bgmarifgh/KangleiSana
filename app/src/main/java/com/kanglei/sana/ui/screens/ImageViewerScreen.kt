@@ -81,6 +81,7 @@ import kotlinx.coroutines.launch
 fun ImageViewerScreen(
     images: List<CachedVideoEntity>,
     startIndex: Int,
+    isAdmin: Boolean = false,
     thumbnailLoader: MediaThumbnailLoader,
     resolveStreamTicket: suspend (String, Boolean) -> StreamUrlTicket?,
     onBack: () -> Unit
@@ -331,8 +332,13 @@ fun ImageViewerScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                val imgMeta = buildList {
+                    if (isAdmin && currentImage.storageProject.isNotBlank()) add(currentImage.storageProject)
+                    add(formatBytes(currentImage.sizeBytes))
+                    add("${(zoomScale * 100).toInt()}%")
+                }.joinToString(" · ")
                 Text(
-                    text = "${currentImage.storageProject} · ${formatBytes(currentImage.sizeBytes)} · ${(zoomScale * 100).toInt()}%",
+                    text = imgMeta,
                     fontFamily = MonoFontFamily,
                     fontSize = 10.sp,
                     color = CrimsonDeep,
