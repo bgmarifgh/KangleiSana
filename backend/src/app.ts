@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import express, { Express, NextFunction, Request, Response } from "express";
 import helmet from "helmet";
-import { DbQueryFn, isDatabaseConfigured, query as defaultQuery } from "./db.js";
+import { DbQueryFn, ensureRewardTicketSchema, isDatabaseConfigured, query as defaultQuery, runInTransaction } from "./db.js";
 import {
   clampPresignTtl,
   classifyMediaKind,
@@ -16,6 +16,8 @@ import {
 
 export interface AppDependencies {
   dbQuery?: DbQueryFn;
+  dbTransaction?: <T>(fn: (txQuery: DbQueryFn) => Promise<T>) => Promise<T>;
+  ensureSchema?: () => Promise<void>;
   storage?: StorageService;
   env?: NodeJS.ProcessEnv;
 }
@@ -123,6 +125,65 @@ function isValidDeviceId(value: string): boolean {
   return typeof value === "string" && value.trim().length >= 8 && value.trim().length <= 128;
 }
 
+function stripOuterQuotes(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? "";
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function classifyDbError(
+  err: unknown,
+  defaultCode: string,
+  defaultError: string
+): { pgCode: string | null; status: number; code: string; error: string } {
+  const rawCode =
+    err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code
+      : null;
+  const msg = err instanceof Error ? err.message : "";
+  const isConnError =
+    rawCode === "ECONNRESET" ||
+    rawCode === "ECONNREFUSED" ||
+    rawCode === "ETIMEDOUT" ||
+    rawCode === "EPIPE" ||
+    rawCode === "ENOTFOUND" ||
+    rawCode === "57P01" ||
+    rawCode === "57P02" ||
+    rawCode === "57P03" ||
+    rawCode === "08000" ||
+    rawCode === "08003" ||
+    rawCode === "08006" ||
+    msg.includes("NEON_DATABASE_URL is not configured") ||
+    msg.includes("Connection terminated");
+  if (isConnError) {
+    return {
+      pgCode: rawCode,
+      status: 503,
+      code: "DB_UNAVAILABLE",
+      error: "Database service temporarily unavailable. Please try again.",
+    };
+  }
+  if (rawCode === "42501" || rawCode === "42P01" || rawCode === "42703") {
+    return {
+      pgCode: rawCode,
+      status: 503,
+      code: "DB_SCHEMA_MISSING",
+      error: "Reward ticket database schema is missing or lacks privileges.",
+    };
+  }
+  return {
+    pgCode: rawCode,
+    status: 500,
+    code: defaultCode,
+    error: defaultError,
+  };
+}
+
 function generateTicketCode(): string {
   const raw = crypto.randomBytes(8).toString("hex").toUpperCase();
   return `KS-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}`;
@@ -157,6 +218,24 @@ function mapVideoRow(r: Record<string, unknown>) {
 export function createApp(deps: AppDependencies = {}): Express {
   const env = deps.env ?? process.env;
   const dbQuery: DbQueryFn = deps.dbQuery ?? ((text, params) => defaultQuery(text, params));
+  const dbTransaction: <T>(fn: (txQuery: DbQueryFn) => Promise<T>) => Promise<T> =
+    deps.dbTransaction ?? (deps.dbQuery ? async (fn) => fn(deps.dbQuery!) : runInTransaction);
+  let schemaEnsuredPromise: Promise<void> | null = null;
+  async function ensureTicketSchema(): Promise<void> {
+    if (deps.ensureSchema) {
+      return deps.ensureSchema();
+    }
+    if (deps.dbQuery) {
+      return;
+    }
+    if (!schemaEnsuredPromise) {
+      schemaEnsuredPromise = ensureRewardTicketSchema(dbQuery).catch((err) => {
+        schemaEnsuredPromise = null;
+        throw err;
+      });
+    }
+    return schemaEnsuredPromise;
+  }
   const storage: StorageService = deps.storage ?? createS3StorageService(env);
 
   const sessionTtlHours = parsePositiveInt(env.SESSION_TTL_HOURS, 168, 1, 720);
@@ -327,52 +406,49 @@ export function createApp(deps: AppDependencies = {}): Express {
     const header = req.headers.authorization || "";
     const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
     if (!token) return null;
-    try {
-      const result = await dbQuery<{
-        session_id: string;
-        user_id: string;
-        username: string;
-        role: "USER" | "ADMIN";
-        is_active: boolean;
-        revoked: boolean;
-        expires_at: Date | string;
-      }>(
-        `SELECT s.id AS session_id, u.id AS user_id, u.username, u.role, u.is_active,
-                s.revoked, s.expires_at
-           FROM ks_sessions s
-           JOIN ks_users u ON u.id = s.user_id
-          WHERE s.token_hash = $1
-          LIMIT 1`,
-        [sha256Hex(token)]
-      );
-      const row = result.rows[0];
-      const expiresAtMs = row ? new Date(row.expires_at).getTime() : 0;
-      if (!row || row.revoked || !row.is_active || !Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
-        return null;
-      }
-      return {
-        sessionId: row.session_id,
-        userId: row.user_id,
-        username: row.username,
-        role: row.role,
-        isActive: row.is_active,
-        expiresAtMs,
-      };
-    } catch {
+    const result = await dbQuery<{
+      session_id: string;
+      user_id: string;
+      username: string;
+      role: "USER" | "ADMIN";
+      is_active: boolean;
+      revoked: boolean;
+      expires_at: Date | string;
+    }>(
+      `SELECT s.id AS session_id, u.id AS user_id, u.username, u.role, u.is_active,
+              s.revoked, s.expires_at
+         FROM ks_sessions s
+         JOIN ks_users u ON u.id = s.user_id
+        WHERE s.token_hash = $1
+        LIMIT 1`,
+      [sha256Hex(token)]
+    );
+    const row = result.rows[0];
+    const expiresAtMs = row ? new Date(row.expires_at).getTime() : 0;
+    if (!row || row.revoked || !row.is_active || !Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
       return null;
     }
+    return {
+      sessionId: row.session_id,
+      userId: row.user_id,
+      username: row.username,
+      role: row.role,
+      isActive: row.is_active,
+      expiresAtMs,
+    };
   }
 
   async function issueTemporarySession(
     user: { id: string; username: string; role: string; is_active: boolean },
-    durationMinutes: number
+    durationMinutes: number,
+    q: DbQueryFn = dbQuery
   ) {
     const sessionId = crypto.randomUUID();
     const accessToken = crypto.randomBytes(32).toString("base64url");
     const refreshToken = crypto.randomBytes(32).toString("base64url");
     const nowMs = Date.now();
     const expiresAt = new Date(nowMs + durationMinutes * 60 * 1000);
-    await dbQuery(
+    await q(
       `INSERT INTO ks_sessions (id, user_id, token_hash, refresh_hash, revoked, expires_at)
        VALUES ($1, $2, $3, $4, FALSE, $5)`,
       [sessionId, user.id, sha256Hex(accessToken), sha256Hex(refreshToken), expiresAt]
@@ -391,14 +467,17 @@ export function createApp(deps: AppDependencies = {}): Express {
     };
   }
 
-  async function getOrCreateGuestUserForDevice(deviceHash: string): Promise<{
+  async function getOrCreateGuestUserForDevice(
+    deviceHash: string,
+    q: DbQueryFn = dbQuery
+  ): Promise<{
     id: string;
     username: string;
     role: string;
     is_active: boolean;
   }> {
     const guestUsername = `free_${deviceHash.slice(0, 12)}`;
-    const existing = await dbQuery<{
+    const existing = await q<{
       id: string;
       username: string;
       role: string;
@@ -413,7 +492,7 @@ export function createApp(deps: AppDependencies = {}): Express {
     const id = crypto.randomUUID();
     // Random unguessable password hash so guest ticket accounts cannot log in with passwords
     const randomHash = hashPassword(crypto.randomBytes(32).toString("hex"));
-    const inserted = await dbQuery<{
+    const inserted = await q<{
       id: string;
       username: string;
       role: string;
@@ -421,10 +500,26 @@ export function createApp(deps: AppDependencies = {}): Express {
     }>(
       `INSERT INTO ks_users (id, username, email, password_hash, role, is_active)
        VALUES ($1, $2, NULL, $3, 'USER', TRUE)
+       ON CONFLICT (username) DO NOTHING
        RETURNING id, username, role, is_active`,
       [id, guestUsername, randomHash]
     );
-    return inserted.rows[0];
+    if (inserted.rows[0]) {
+      return inserted.rows[0];
+    }
+    const refetched = await q<{
+      id: string;
+      username: string;
+      role: string;
+      is_active: boolean;
+    }>(
+      "SELECT id, username, role, is_active FROM ks_users WHERE username = $1 LIMIT 1",
+      [guestUsername]
+    );
+    if (!refetched.rows[0]) {
+      throw new Error("Unable to resolve guest ticket user");
+    }
+    return refetched.rows[0];
   }
 
   // ---------------- AUTHENTICATION ----------------
@@ -517,6 +612,7 @@ export function createApp(deps: AppDependencies = {}): Express {
   // the exact remaining temporary access time of the redeemed session without extending it.
   app.post("/v1/auth/register", async (req, res) => {
     try {
+      await ensureTicketSchema();
       const auth = await tryResolveOptionalAuth(req);
       if (!auth) {
         res.status(403).json({
@@ -750,6 +846,7 @@ export function createApp(deps: AppDependencies = {}): Express {
   });
 
   app.get("/v1/session/me", requireAuth, async (req: AuthedRequest, res) => {
+    await ensureTicketSchema();
     const controls = await getControls();
     const ticketRes = await dbQuery<{ id: string; user_id: string | null }>(
       "SELECT id, user_id FROM ks_access_tickets WHERE redeemed_session_id = $1 AND status = 'REDEEMED'",
@@ -1219,12 +1316,16 @@ export function createApp(deps: AppDependencies = {}): Express {
 
   // ---------------- FREE ACCESS REWARDED AD TICKETS ----------------
   app.post("/v1/free-access/batches", async (req, res) => {
+    let stage = "schema";
     try {
+      await ensureTicketSchema();
+      stage = "controls";
       const controls = await getControls();
       if (!controls.rewardedAdsEnabled) {
         res.status(423).json({ error: "Rewarded ads are currently disabled by administrator." });
         return;
       }
+      stage = "payload";
       const rawPkg = typeof req.body?.packageId === "string" ? req.body.packageId.trim().toUpperCase() : "";
       const rawDeviceId = typeof req.body?.deviceId === "string" ? req.body.deviceId.trim() : "";
       if (!(rawPkg in FREE_ACCESS_PACKAGES)) {
@@ -1236,10 +1337,12 @@ export function createApp(deps: AppDependencies = {}): Express {
         return;
       }
       const pkg = FREE_ACCESS_PACKAGES[rawPkg as keyof typeof FREE_ACCESS_PACKAGES];
+      stage = "auth";
       const auth = await tryResolveOptionalAuth(req);
       const batchId = crypto.randomUUID();
       const deviceHash = sha256Hex(rawDeviceId);
 
+      stage = "insert_batch";
       await dbQuery(
         `INSERT INTO ks_ticket_batches
            (id, user_id, device_id_hash, package_id, required_ads, completed_ads, reward_minutes, status)
@@ -1257,12 +1360,22 @@ export function createApp(deps: AppDependencies = {}): Express {
         serverTimeEpochMs: Date.now(),
       });
     } catch (err) {
-      console.error("Create ticket batch error", err instanceof Error ? err.message : "unknown");
-      res.status(500).json({ error: "Unable to create reward package batch" });
+      const classified = classifyDbError(err, "BATCH_CREATE_FAILED", "Unable to create reward package batch");
+      console.error(
+        JSON.stringify({
+          event: "ticket_batch_create_failed",
+          stage,
+          code: classified.code,
+          pgCode: classified.pgCode,
+          status: classified.status,
+        })
+      );
+      res.status(classified.status).json({ error: classified.error, code: classified.code });
     }
   });
 
   app.post("/v1/free-access/batches/:batchId/complete-ad", async (req, res) => {
+    let stage = "payload";
     try {
       const batchId = req.params.batchId;
       if (!isValidUuid(batchId)) {
@@ -1281,7 +1394,8 @@ export function createApp(deps: AppDependencies = {}): Express {
       const deviceHash = sha256Hex(rawDeviceId);
 
       // If UNITY_S2S_SECRET is configured, require a valid HMAC-SHA256 signature over batchId:adUnitId:completionToken
-      const s2sSecret = env.UNITY_S2S_SECRET?.trim() ?? "";
+      stage = "s2s_check";
+      const s2sSecret = stripOuterQuotes(env.UNITY_S2S_SECRET);
       let verifiedVia: "S2S_HMAC" | "CALLBACK_PROOF" = "CALLBACK_PROOF";
       if (s2sSecret) {
         const expected = crypto
@@ -1289,120 +1403,159 @@ export function createApp(deps: AppDependencies = {}): Express {
           .update(`${batchId}:${adUnitId}:${completionToken}`, "utf8")
           .digest("hex");
         if (!hmacSignature || !timingSafeEqualStrings(hmacSignature.toLowerCase(), expected.toLowerCase())) {
-          res.status(403).json({ error: "Reward verification signature rejected." });
+          res.status(403).json({ error: "Reward verification signature rejected.", code: "INVALID_S2S_SIGNATURE" });
           return;
         }
         verifiedVia = "S2S_HMAC";
       }
 
-      const batchRes = await dbQuery<{
-        id: string;
-        user_id: string | null;
-        device_id_hash: string;
-        package_id: "PACK_1" | "PACK_5" | "PACK_30";
-        required_ads: number;
-        completed_ads: number;
-        reward_minutes: number;
-        status: string;
-      }>(
-        "SELECT * FROM ks_ticket_batches WHERE id = $1 LIMIT 1",
-        [batchId]
-      );
-      const batch = batchRes.rows[0];
-      if (!batch || batch.device_id_hash !== deviceHash) {
+      stage = "schema";
+      await ensureTicketSchema();
+      stage = "auth";
+      const auth = await tryResolveOptionalAuth(req);
+      const completionHash = sha256Hex(`${batchId}:${completionToken}`);
+
+      const txResult = await dbTransaction(async (txQuery) => {
+        stage = "tx_lookup_batch";
+        const batchRes = await txQuery<{
+          id: string;
+          user_id: string | null;
+          device_id_hash: string;
+          package_id: "PACK_1" | "PACK_5" | "PACK_30";
+          required_ads: number;
+          completed_ads: number;
+          reward_minutes: number;
+          status: string;
+        }>("SELECT * FROM ks_ticket_batches WHERE id = $1 LIMIT 1", [batchId]);
+        const batch = batchRes.rows[0];
+        if (!batch || batch.device_id_hash !== deviceHash) {
+          return { kind: "not_found" as const };
+        }
+        if (batch.status !== "IN_PROGRESS") {
+          return { kind: "batch_not_in_progress" as const };
+        }
+
+        stage = "tx_duplicate_check";
+        const existingProof = await txQuery<{ completion_hash: string }>(
+          "SELECT completion_hash FROM ks_reward_completions WHERE completion_hash = $1 LIMIT 1",
+          [completionHash]
+        );
+        if (existingProof.rows[0]) {
+          return { kind: "duplicate" as const };
+        }
+
+        stage = "tx_insert_completion";
+        await txQuery(
+          `INSERT INTO ks_reward_completions (completion_hash, batch_id, ad_unit_id, verified_via)
+           VALUES ($1, $2, $3, $4)`,
+          [completionHash, batchId, adUnitId, verifiedVia]
+        );
+
+        const newCompleted = Math.min(batch.required_ads, Number(batch.completed_ads) + 1);
+        const isNowComplete = newCompleted >= batch.required_ads;
+        const newStatus = isNowComplete ? "COMPLETED" : "IN_PROGRESS";
+
+        stage = "tx_update_batch";
+        await txQuery(
+          `UPDATE ks_ticket_batches
+              SET completed_ads = $1, status = $2, updated_at = NOW()
+            WHERE id = $3`,
+          [newCompleted, newStatus, batchId]
+        );
+
+        let issuedTicket: null | {
+          id: string;
+          ticketCode: string;
+          ticketCodeMasked: string;
+          packageId: string;
+          rewardMinutes: number;
+          status: string;
+          issuedAtEpochMs: number;
+          expiresAtEpochMs: number;
+        } = null;
+
+        if (isNowComplete) {
+          stage = "tx_insert_ticket";
+          const ticketId = crypto.randomUUID();
+          const rawCode = generateTicketCode();
+          const masked = maskTicketCode(rawCode);
+          const nowMs = Date.now();
+          const expiresAt = new Date(nowMs + TICKET_UNUSED_TTL_MS);
+          const ownerUserId = batch.user_id ?? auth?.userId ?? null;
+
+          await txQuery(
+            `INSERT INTO ks_access_tickets
+               (id, ticket_code_hash, ticket_code_masked, user_id, device_id_hash, package_id, reward_minutes, status, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'AVAILABLE', $8)`,
+            [ticketId, sha256Hex(rawCode), masked, ownerUserId, deviceHash, batch.package_id, batch.reward_minutes, expiresAt]
+          );
+          issuedTicket = {
+            id: ticketId,
+            ticketCode: rawCode,
+            ticketCodeMasked: masked,
+            packageId: batch.package_id,
+            rewardMinutes: batch.reward_minutes,
+            status: "AVAILABLE",
+            issuedAtEpochMs: nowMs,
+            expiresAtEpochMs: expiresAt.getTime(),
+          };
+        }
+
+        return {
+          kind: "ok" as const,
+          batch: {
+            batchId: batch.id,
+            packageId: batch.package_id,
+            requiredAds: Number(batch.required_ads),
+            completedAds: newCompleted,
+            rewardMinutes: Number(batch.reward_minutes),
+            status: newStatus,
+          },
+          issuedTicket,
+        };
+      });
+
+      if (txResult.kind === "not_found") {
         res.status(404).json({ error: "Reward batch not found." });
         return;
       }
-      if (batch.status !== "IN_PROGRESS") {
+      if (txResult.kind === "batch_not_in_progress") {
         res.status(409).json({ error: "Reward batch is already completed or cancelled." });
         return;
       }
-
-      const completionHash = sha256Hex(`${batchId}:${completionToken}`);
-      const existingProof = await dbQuery<{ completion_hash: string }>(
-        "SELECT completion_hash FROM ks_reward_completions WHERE completion_hash = $1 LIMIT 1",
-        [completionHash]
-      );
-      if (existingProof.rows[0]) {
-        res.status(409).json({ error: "Duplicate rewarded ad completion rejected." });
+      if (txResult.kind === "duplicate") {
+        res.status(409).json({ error: "Duplicate rewarded ad completion rejected.", code: "DUPLICATE_REWARD_CALLBACK" });
         return;
       }
 
-      await dbQuery(
-        `INSERT INTO ks_reward_completions (completion_hash, batch_id, ad_unit_id, verified_via)
-         VALUES ($1, $2, $3, $4)`,
-        [completionHash, batchId, adUnitId, verifiedVia]
-      );
-
-      const newCompleted = Math.min(batch.required_ads, Number(batch.completed_ads) + 1);
-      const isNowComplete = newCompleted >= batch.required_ads;
-      const newStatus = isNowComplete ? "COMPLETED" : "IN_PROGRESS";
-
-      await dbQuery(
-        `UPDATE ks_ticket_batches
-            SET completed_ads = $1, status = $2, updated_at = NOW()
-          WHERE id = $3`,
-        [newCompleted, newStatus, batchId]
-      );
-
-      let issuedTicket: null | {
-        id: string;
-        ticketCode: string;
-        ticketCodeMasked: string;
-        packageId: string;
-        rewardMinutes: number;
-        status: string;
-        issuedAtEpochMs: number;
-        expiresAtEpochMs: number;
-      } = null;
-
-      if (isNowComplete) {
-        const ticketId = crypto.randomUUID();
-        const rawCode = generateTicketCode();
-        const masked = maskTicketCode(rawCode);
-        const nowMs = Date.now();
-        const expiresAt = new Date(nowMs + TICKET_UNUSED_TTL_MS);
-        const auth = await tryResolveOptionalAuth(req);
-        const ownerUserId = batch.user_id ?? auth?.userId ?? null;
-
-        await dbQuery(
-          `INSERT INTO ks_access_tickets
-             (id, ticket_code_hash, ticket_code_masked, user_id, device_id_hash, package_id, reward_minutes, status, expires_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, 'AVAILABLE', $8)`,
-          [ticketId, sha256Hex(rawCode), masked, ownerUserId, deviceHash, batch.package_id, batch.reward_minutes, expiresAt]
-        );
-        issuedTicket = {
-          id: ticketId,
-          ticketCode: rawCode,
-          ticketCodeMasked: masked,
-          packageId: batch.package_id,
-          rewardMinutes: batch.reward_minutes,
-          status: "AVAILABLE",
-          issuedAtEpochMs: nowMs,
-          expiresAtEpochMs: expiresAt.getTime(),
-        };
-      }
-
       res.json({
-        batch: {
-          batchId: batch.id,
-          packageId: batch.package_id,
-          requiredAds: Number(batch.required_ads),
-          completedAds: newCompleted,
-          rewardMinutes: Number(batch.reward_minutes),
-          status: newStatus,
-        },
-        issuedTicket,
+        batch: txResult.batch,
+        issuedTicket: txResult.issuedTicket,
         verifiedVia,
         serverTimeEpochMs: Date.now(),
       });
     } catch (err) {
-      console.error("Complete ad error", err instanceof Error ? err.message : "unknown");
-      res.status(500).json({ error: "Unable to record rewarded ad completion" });
+      const pgCode = err && typeof err === "object" && "code" in err ? (err as { code?: string }).code : undefined;
+      if (pgCode === "23505") {
+        res.status(409).json({ error: "Duplicate rewarded ad completion rejected.", code: "DUPLICATE_REWARD_CALLBACK" });
+        return;
+      }
+      const classified = classifyDbError(err, "COMPLETE_AD_FAILED", "Unable to record rewarded ad completion");
+      console.error(
+        JSON.stringify({
+          event: "complete_ad_failed",
+          stage,
+          code: classified.code,
+          pgCode: classified.pgCode,
+          status: classified.status,
+        })
+      );
+      res.status(classified.status).json({ error: classified.error, code: classified.code });
     }
   });
 
   app.post("/v1/free-access/tickets/redeem", async (req, res) => {
+    let stage = "payload";
     try {
       const ticketCode = typeof req.body?.ticketCode === "string" ? req.body.ticketCode.trim().toUpperCase() : "";
       const rawDeviceId = typeof req.body?.deviceId === "string" ? req.body.deviceId.trim() : "";
@@ -1417,87 +1570,132 @@ export function createApp(deps: AppDependencies = {}): Express {
       const codeHash = sha256Hex(ticketCode);
       const deviceHash = sha256Hex(rawDeviceId);
 
-      const lookup = await dbQuery<{
-        id: string;
-        user_id: string | null;
-        device_id_hash: string;
-        reward_minutes: number;
-        status: string;
-        expires_at: Date | string;
-      }>(
-        "SELECT id, user_id, device_id_hash, reward_minutes, status, expires_at FROM ks_access_tickets WHERE ticket_code_hash = $1 LIMIT 1",
-        [codeHash]
-      );
-      const ticket = lookup.rows[0];
-      if (!ticket) {
+      stage = "schema";
+      await ensureTicketSchema();
+      stage = "auth";
+      const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
+      const auth = await tryResolveOptionalAuth(req);
+      if (authHeader && !auth) {
+        res.status(401).json({ error: "Session expired or revoked.", code: "INVALID_SESSION" });
+        return;
+      }
+      stage = "controls";
+      const controls = await getControls();
+
+      const txResult = await dbTransaction(async (txQuery) => {
+        stage = "tx_lookup_ticket";
+        const lookup = await txQuery<{
+          id: string;
+          user_id: string | null;
+          device_id_hash: string;
+          reward_minutes: number;
+          status: string;
+          expires_at: Date | string;
+        }>(
+          "SELECT id, user_id, device_id_hash, reward_minutes, status, expires_at FROM ks_access_tickets WHERE ticket_code_hash = $1 LIMIT 1",
+          [codeHash]
+        );
+        const ticket = lookup.rows[0];
+        if (!ticket) {
+          return { kind: "not_found" as const };
+        }
+        if (ticket.status === "REDEEMED") {
+          return { kind: "already_redeemed" as const };
+        }
+        const expiresMs = new Date(ticket.expires_at).getTime();
+        if (ticket.status === "EXPIRED" || !Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+          await txQuery("UPDATE ks_access_tickets SET status = 'EXPIRED' WHERE id = $1", [ticket.id]);
+          return { kind: "expired" as const };
+        }
+
+        stage = "tx_resolve_user";
+        let sessionUser: { id: string; username: string; role: string; is_active: boolean };
+        if (auth) {
+          sessionUser = { id: auth.userId, username: auth.username, role: auth.role, is_active: auth.isActive };
+        } else if (ticket.user_id) {
+          const uRes = await txQuery<{ id: string; username: string; role: string; is_active: boolean }>(
+            "SELECT id, username, role, is_active FROM ks_users WHERE id = $1 LIMIT 1",
+            [ticket.user_id]
+          );
+          sessionUser = uRes.rows[0] ?? (await getOrCreateGuestUserForDevice(deviceHash, txQuery));
+        } else {
+          sessionUser = await getOrCreateGuestUserForDevice(deviceHash, txQuery);
+        }
+
+        if (!controls.appAccessEnabled && sessionUser.role !== "ADMIN") {
+          return { kind: "access_disabled" as const };
+        }
+
+        stage = "tx_claim_ticket";
+        const redeemed = await txQuery<{ id: string; reward_minutes: number }>(
+          `UPDATE ks_access_tickets
+              SET status = 'REDEEMED', redeemed_at = NOW(), user_id = $2
+            WHERE id = $1 AND status = 'AVAILABLE' AND expires_at > NOW()
+            RETURNING id, reward_minutes`,
+          [ticket.id, sessionUser.id]
+        );
+        if (!redeemed.rows[0]) {
+          return { kind: "conflict" as const };
+        }
+
+        stage = "tx_issue_session";
+        const session = await issueTemporarySession(sessionUser, Number(redeemed.rows[0].reward_minutes), txQuery);
+        await txQuery(
+          "UPDATE ks_access_tickets SET redeemed_session_id = $1 WHERE id = $2",
+          [session.sessionId, ticket.id]
+        );
+
+        return {
+          kind: "ok" as const,
+          payload: {
+            ...session,
+            redeemedTicketId: ticket.id,
+            rewardMinutes: Number(redeemed.rows[0].reward_minutes),
+          },
+        };
+      });
+
+      if (txResult.kind === "not_found") {
         res.status(404).json({ error: "Ticket not found or invalid." });
         return;
       }
-      if (ticket.status === "REDEEMED") {
+      if (txResult.kind === "already_redeemed") {
         res.status(409).json({ error: "This ticket has already been redeemed." });
         return;
       }
-      const expiresMs = new Date(ticket.expires_at).getTime();
-      if (ticket.status === "EXPIRED" || !Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
-        await dbQuery("UPDATE ks_access_tickets SET status = 'EXPIRED' WHERE id = $1", [ticket.id]);
+      if (txResult.kind === "expired") {
         res.status(410).json({ error: "This ticket has expired." });
         return;
       }
-
-      const auth = await tryResolveOptionalAuth(req);
-      let sessionUser: { id: string; username: string; role: string; is_active: boolean };
-      if (auth) {
-        sessionUser = { id: auth.userId, username: auth.username, role: auth.role, is_active: auth.isActive };
-      } else if (ticket.user_id) {
-        const uRes = await dbQuery<{ id: string; username: string; role: string; is_active: boolean }>(
-          "SELECT id, username, role, is_active FROM ks_users WHERE id = $1 LIMIT 1",
-          [ticket.user_id]
-        );
-        sessionUser = uRes.rows[0] ?? (await getOrCreateGuestUserForDevice(deviceHash));
-      } else {
-        sessionUser = await getOrCreateGuestUserForDevice(deviceHash);
-      }
-
-      const controls = await getControls();
-      if (!controls.appAccessEnabled && sessionUser.role !== "ADMIN") {
+      if (txResult.kind === "access_disabled") {
         res.status(423).json({ error: "Application access disabled by administrator." });
         return;
       }
-
-      // Atomic single-use claim prevents duplicate/concurrent redemption
-      const redeemed = await dbQuery<{ id: string; reward_minutes: number }>(
-        `UPDATE ks_access_tickets
-            SET status = 'REDEEMED', redeemed_at = NOW(), user_id = $2
-          WHERE id = $1 AND status = 'AVAILABLE' AND expires_at > NOW()
-          RETURNING id, reward_minutes`,
-        [ticket.id, sessionUser.id]
-      );
-      if (!redeemed.rows[0]) {
+      if (txResult.kind === "conflict") {
         res.status(409).json({ error: "Ticket was already redeemed or expired." });
         return;
       }
 
-      const session = await issueTemporarySession(sessionUser, Number(redeemed.rows[0].reward_minutes));
-      await dbQuery(
-        "UPDATE ks_access_tickets SET redeemed_session_id = $1 WHERE id = $2",
-        [session.sessionId, ticket.id]
-      );
-
-      res.json({
-        ...session,
-        redeemedTicketId: ticket.id,
-        rewardMinutes: Number(redeemed.rows[0].reward_minutes),
-      });
+      res.json(txResult.payload);
     } catch (err) {
-      console.error("Redeem ticket error", err instanceof Error ? err.message : "unknown");
-      res.status(500).json({ error: "Unable to redeem ticket" });
+      const classified = classifyDbError(err, "REDEEM_FAILED", "Unable to redeem ticket");
+      console.error(
+        JSON.stringify({
+          event: "redeem_ticket_failed",
+          stage,
+          code: classified.code,
+          pgCode: classified.pgCode,
+          status: classified.status,
+        })
+      );
+      res.status(classified.status).json({ error: classified.error, code: classified.code });
     }
   });
 
   // Helper to fetch server-authoritative ticket summary for a user/device
-  async function loadTicketSummary(auth: AuthedUser | null, deviceHash: string | null) {
+  async function loadTicketSummary(auth: AuthedUser | null, deviceHash: string | null, q: DbQueryFn = dbQuery) {
     const rows = auth
-      ? await dbQuery<{
+      ? await q<{
           id: string;
           ticket_code_masked: string;
           package_id: string;
@@ -1518,7 +1716,7 @@ export function createApp(deps: AppDependencies = {}): Express {
                 ORDER BY issued_at DESC`,
           deviceHash ? [auth.userId, deviceHash] : [auth.userId]
         )
-      : await dbQuery<{
+      : await q<{
           id: string;
           ticket_code_masked: string;
           package_id: string;
@@ -1571,12 +1769,14 @@ export function createApp(deps: AppDependencies = {}): Express {
 
   // Optional Unity Ads Server-to-Server (S2S) callback receiver (signed with UNITY_S2S_SECRET)
   app.get("/v1/free-access/unity-s2s", async (req, res) => {
+    let stage = "config";
     try {
-      const s2sSecret = env.UNITY_S2S_SECRET?.trim() ?? "";
+      const s2sSecret = stripOuterQuotes(env.UNITY_S2S_SECRET);
       if (!s2sSecret) {
         res.status(403).json({ error: "S2S verification is not configured.", code: "S2S_NOT_CONFIGURED" });
         return;
       }
+      stage = "params";
       const adUnitId = typeof req.query.sid === "string" ? req.query.sid.trim() : "";
       const oid = typeof req.query.oid === "string" ? req.query.oid.trim() : "";
       const hmac = typeof req.query.hmac === "string" ? req.query.hmac.trim() : "";
@@ -1584,6 +1784,7 @@ export function createApp(deps: AppDependencies = {}): Express {
         res.status(400).json({ error: "Invalid Unity S2S callback parameters.", code: "INVALID_S2S_PARAMS" });
         return;
       }
+      stage = "hmac";
       const expected = crypto
         .createHmac("sha256", s2sSecret)
         .update(`${adUnitId}:${oid}`, "utf8")
@@ -1592,33 +1793,50 @@ export function createApp(deps: AppDependencies = {}): Express {
         res.status(403).json({ error: "Invalid Unity S2S HMAC signature.", code: "INVALID_S2S_SIGNATURE" });
         return;
       }
+      stage = "schema";
+      await ensureTicketSchema();
       const s2sProofHash = sha256Hex(`s2s:${adUnitId}:${oid}`);
       const batchId = crypto.randomUUID();
-      await dbQuery(
-        `INSERT INTO ks_ticket_batches
-           (id, user_id, device_id_hash, package_id, required_ads, completed_ads, reward_minutes, status)
-         VALUES ($1, NULL, $2, 'PACK_1', 1, 1, 1, 'COMPLETED')`,
-        [batchId, sha256Hex("unity_s2s_webhook")]
-      );
-      await dbQuery(
-        `INSERT INTO ks_reward_completions (completion_hash, batch_id, ad_unit_id, verified_via)
-         VALUES ($1, $2, $3, 'S2S_HMAC')
-         ON CONFLICT DO NOTHING`,
-        [s2sProofHash, batchId, adUnitId]
-      );
+      await dbTransaction(async (txQuery) => {
+        stage = "tx_insert_batch";
+        await txQuery(
+          `INSERT INTO ks_ticket_batches
+             (id, user_id, device_id_hash, package_id, required_ads, completed_ads, reward_minutes, status)
+           VALUES ($1, NULL, $2, 'PACK_1', 1, 1, 1, 'COMPLETED')`,
+          [batchId, sha256Hex("unity_s2s_webhook")]
+        );
+        stage = "tx_insert_completion";
+        await txQuery(
+          `INSERT INTO ks_reward_completions (completion_hash, batch_id, ad_unit_id, verified_via)
+           VALUES ($1, $2, $3, 'S2S_HMAC')
+           ON CONFLICT DO NOTHING`,
+          [s2sProofHash, batchId, adUnitId]
+        );
+      });
       res.status(200).json({ ok: true, oid });
     } catch (err) {
-      console.error("Unity S2S callback error", err instanceof Error ? err.message : "unknown");
-      res.status(500).json({ error: "Unable to process S2S callback", code: "S2S_ERROR" });
+      const classified = classifyDbError(err, "S2S_ERROR", "Unable to process S2S callback");
+      console.error(
+        JSON.stringify({
+          event: "unity_s2s_failed",
+          stage,
+          code: classified.code,
+          pgCode: classified.pgCode,
+          status: classified.status,
+        })
+      );
+      res.status(classified.status).json({ error: classified.error, code: classified.code });
     }
   });
 
   // Dynamic FREE access: 1 completed rewarded ad = 1 ticket (1 minute). Zero fixed packages required.
   app.post("/v1/free-access/tickets/earn", async (req, res) => {
+    let stage = "auth";
     try {
       const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
       const auth = await tryResolveOptionalAuth(req);
       if (authHeader && !auth) {
+        console.warn(JSON.stringify({ event: "ticket_earn_rejected", stage, code: "INVALID_SESSION", status: 401 }));
         res.status(401).json({
           error: "Session expired or revoked.",
           code: "INVALID_SESSION",
@@ -1626,6 +1844,7 @@ export function createApp(deps: AppDependencies = {}): Express {
         return;
       }
 
+      stage = "controls";
       const controls = await getControls();
       if (!controls.appAccessEnabled && auth?.role !== "ADMIN") {
         res.status(423).json({
@@ -1642,6 +1861,7 @@ export function createApp(deps: AppDependencies = {}): Express {
         return;
       }
 
+      stage = "payload";
       const rawDeviceId = typeof req.body?.deviceId === "string" ? req.body.deviceId.trim() : "";
       const adUnitId = typeof req.body?.adUnitId === "string" ? req.body.adUnitId.trim() : "";
       const completionToken = typeof req.body?.completionToken === "string" ? req.body.completionToken.trim() : "";
@@ -1650,6 +1870,7 @@ export function createApp(deps: AppDependencies = {}): Express {
       const adState = typeof req.body?.adState === "string" ? req.body.adState.trim().toUpperCase() : "";
 
       if (completedFlag === false || (adState && adState !== "COMPLETED")) {
+        console.warn(JSON.stringify({ event: "ticket_earn_rejected", stage, code: "AD_NOT_COMPLETED", status: 400 }));
         res.status(400).json({
           error: "Only completed rewarded advertisements earn tickets.",
           code: "AD_NOT_COMPLETED",
@@ -1666,6 +1887,7 @@ export function createApp(deps: AppDependencies = {}): Express {
         completionToken.length > 512 ||
         /\s/.test(completionToken)
       ) {
+        console.warn(JSON.stringify({ event: "ticket_earn_rejected", stage, code: "INVALID_REWARD_PAYLOAD", status: 400 }));
         res.status(400).json({
           error: "Valid deviceId, adUnitId, and completionToken are required.",
           code: "INVALID_REWARD_PAYLOAD",
@@ -1673,7 +1895,11 @@ export function createApp(deps: AppDependencies = {}): Express {
         return;
       }
 
-      const s2sSecret = env.UNITY_S2S_SECRET?.trim() ?? "";
+      stage = "schema";
+      await ensureTicketSchema();
+
+      stage = "s2s_check";
+      const s2sSecret = stripOuterQuotes(env.UNITY_S2S_SECRET);
       let verifiedVia: "S2S_HMAC" | "CALLBACK_PROOF" = "CALLBACK_PROOF";
       if (s2sSecret) {
         const expected = crypto
@@ -1689,6 +1915,7 @@ export function createApp(deps: AppDependencies = {}): Express {
             [s2sProofHash]
           );
           if (!s2sPreVerified.rows[0]) {
+            console.warn(JSON.stringify({ event: "ticket_earn_rejected", stage, code: "INVALID_S2S_SIGNATURE", status: 403 }));
             res.status(403).json({
               error: "Reward verification signature rejected.",
               code: "INVALID_S2S_SIGNATURE",
@@ -1700,18 +1927,6 @@ export function createApp(deps: AppDependencies = {}): Express {
       }
 
       const completionHash = sha256Hex(`earn:${adUnitId}:${completionToken}`);
-      const existingProof = await dbQuery<{ completion_hash: string }>(
-        "SELECT completion_hash FROM ks_reward_completions WHERE completion_hash = $1 LIMIT 1",
-        [completionHash]
-      );
-      if (existingProof.rows[0]) {
-        res.status(409).json({
-          error: "Duplicate rewarded ad completion rejected.",
-          code: "DUPLICATE_REWARD_CALLBACK",
-        });
-        return;
-      }
-
       const deviceHash = sha256Hex(rawDeviceId);
       const batchId = crypto.randomUUID();
       const ticketId = crypto.randomUUID();
@@ -1721,27 +1936,65 @@ export function createApp(deps: AppDependencies = {}): Express {
       const expiresAt = new Date(nowMs + TICKET_UNUSED_TTL_MS);
       const ownerUserId = auth?.userId ?? null;
 
-      await dbQuery(
-        `INSERT INTO ks_ticket_batches
-           (id, user_id, device_id_hash, package_id, required_ads, completed_ads, reward_minutes, status)
-         VALUES ($1, $2, $3, 'PACK_1', 1, 1, 1, 'COMPLETED')`,
-        [batchId, ownerUserId, deviceHash]
-      );
+      const txResult = await dbTransaction(async (txQuery) => {
+        stage = "tx_duplicate_check";
+        const existingProof = await txQuery<{ completion_hash: string }>(
+          "SELECT completion_hash FROM ks_reward_completions WHERE completion_hash = $1 LIMIT 1",
+          [completionHash]
+        );
+        if (existingProof.rows[0]) {
+          return { kind: "duplicate" as const };
+        }
 
-      await dbQuery(
-        `INSERT INTO ks_reward_completions (completion_hash, batch_id, ad_unit_id, verified_via)
-         VALUES ($1, $2, $3, $4)`,
-        [completionHash, batchId, adUnitId, verifiedVia]
-      );
+        stage = "tx_insert_batch";
+        await txQuery(
+          `INSERT INTO ks_ticket_batches
+             (id, user_id, device_id_hash, package_id, required_ads, completed_ads, reward_minutes, status)
+           VALUES ($1, $2, $3, 'PACK_1', 1, 1, 1, 'COMPLETED')`,
+          [batchId, ownerUserId, deviceHash]
+        );
 
-      await dbQuery(
-        `INSERT INTO ks_access_tickets
-           (id, ticket_code_hash, ticket_code_masked, user_id, device_id_hash, package_id, reward_minutes, status, expires_at)
-         VALUES ($1, $2, $3, $4, $5, 'PACK_1', 1, 'AVAILABLE', $6)`,
-        [ticketId, sha256Hex(rawCode), masked, ownerUserId, deviceHash, expiresAt]
-      );
+        stage = "tx_insert_completion";
+        await txQuery(
+          `INSERT INTO ks_reward_completions (completion_hash, batch_id, ad_unit_id, verified_via)
+           VALUES ($1, $2, $3, $4)`,
+          [completionHash, batchId, adUnitId, verifiedVia]
+        );
 
-      const state = await loadTicketSummary(auth, deviceHash);
+        stage = "tx_insert_ticket";
+        await txQuery(
+          `INSERT INTO ks_access_tickets
+             (id, ticket_code_hash, ticket_code_masked, user_id, device_id_hash, package_id, reward_minutes, status, expires_at)
+           VALUES ($1, $2, $3, $4, $5, 'PACK_1', 1, 'AVAILABLE', $6)`,
+          [ticketId, sha256Hex(rawCode), masked, ownerUserId, deviceHash, expiresAt]
+        );
+
+        stage = "tx_summary";
+        const state = await loadTicketSummary(auth, deviceHash, txQuery);
+        return { kind: "issued" as const, state };
+      });
+
+      if (txResult.kind === "duplicate") {
+        console.warn(
+          JSON.stringify({ event: "ticket_earn_rejected", stage, code: "DUPLICATE_REWARD_CALLBACK", status: 409 })
+        );
+        res.status(409).json({
+          error: "Duplicate rewarded ad completion rejected.",
+          code: "DUPLICATE_REWARD_CALLBACK",
+        });
+        return;
+      }
+
+      const { state } = txResult;
+      console.info(
+        JSON.stringify({
+          event: "ticket_earn_issued",
+          ticketId,
+          availableTickets: state.summary.available,
+          verifiedVia,
+          authenticated: Boolean(auth),
+        })
+      );
       res.status(200).json({
         availableTickets: state.summary.available,
         issuedTicket: {
@@ -1762,19 +2015,32 @@ export function createApp(deps: AppDependencies = {}): Express {
     } catch (err) {
       const pgCode = err && typeof err === "object" && "code" in err ? (err as { code?: string }).code : undefined;
       if (pgCode === "23505") {
+        console.warn(
+          JSON.stringify({ event: "ticket_earn_rejected", stage, code: "DUPLICATE_REWARD_CALLBACK", pgCode, status: 409 })
+        );
         res.status(409).json({
           error: "Duplicate rewarded ad completion rejected.",
           code: "DUPLICATE_REWARD_CALLBACK",
         });
         return;
       }
-      console.error("Earn ticket error", err instanceof Error ? err.message : "unknown");
-      res.status(500).json({ error: "Unable to issue ticket", code: "TICKET_ISSUE_FAILED" });
+      const classified = classifyDbError(err, "TICKET_ISSUE_FAILED", "Unable to issue ticket");
+      console.error(
+        JSON.stringify({
+          event: "ticket_earn_failed",
+          stage,
+          code: classified.code,
+          pgCode: classified.pgCode,
+          status: classified.status,
+        })
+      );
+      res.status(classified.status).json({ error: classified.error, code: classified.code });
     }
   });
 
   // Atomically redeem available saved tickets (1 ticket = 1 minute; never negative, never double-redeemed)
   app.post("/v1/free-access/tickets/redeem-available", async (req, res) => {
+    let stage = "payload";
     try {
       const rawDeviceId = typeof req.body?.deviceId === "string" ? req.body.deviceId.trim() : "";
       if (!isValidDeviceId(rawDeviceId)) {
@@ -1794,15 +2060,20 @@ export function createApp(deps: AppDependencies = {}): Express {
         return;
       }
 
+      stage = "schema";
+      await ensureTicketSchema();
+      stage = "auth";
+      const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
       const auth = await tryResolveOptionalAuth(req);
+      if (authHeader && !auth) {
+        res.status(401).json({ error: "Session expired or revoked.", code: "INVALID_SESSION" });
+        return;
+      }
       const deviceHash = sha256Hex(rawDeviceId);
 
-      const sessionUser = auth
-        ? { id: auth.userId, username: auth.username, role: auth.role, is_active: auth.isActive }
-        : await getOrCreateGuestUserForDevice(deviceHash);
-
+      stage = "controls";
       const controls = await getControls();
-      if (!controls.appAccessEnabled && sessionUser.role !== "ADMIN") {
+      if (!controls.appAccessEnabled && auth?.role !== "ADMIN") {
         res.status(423).json({
           error: "Application access disabled by administrator.",
           code: "APP_ACCESS_DISABLED",
@@ -1811,45 +2082,84 @@ export function createApp(deps: AppDependencies = {}): Express {
       }
 
       const limit = requestedCount ?? 1000;
-      const claimedRes = auth
-        ? await dbQuery<{ id: string; reward_minutes: number }>(
-            `WITH picked AS (
-               SELECT id
-                 FROM ks_access_tickets
-                WHERE (user_id = $1 OR device_id_hash = $2)
-                  AND status = 'AVAILABLE'
-                  AND expires_at > NOW()
-                ORDER BY expires_at ASC, issued_at ASC
-                LIMIT $3
-                FOR UPDATE SKIP LOCKED
-             )
-             UPDATE ks_access_tickets t
-                SET status = 'REDEEMED', redeemed_at = NOW(), user_id = $1
-               FROM picked
-              WHERE t.id = picked.id AND t.status = 'AVAILABLE' AND t.expires_at > NOW()
-              RETURNING t.id, t.reward_minutes`,
-            [sessionUser.id, deviceHash, limit]
-          )
-        : await dbQuery<{ id: string; reward_minutes: number }>(
-            `WITH picked AS (
-               SELECT id
-                 FROM ks_access_tickets
-                WHERE device_id_hash = $2
-                  AND status = 'AVAILABLE'
-                  AND expires_at > NOW()
-                ORDER BY expires_at ASC, issued_at ASC
-                LIMIT $3
-                FOR UPDATE SKIP LOCKED
-             )
-             UPDATE ks_access_tickets t
-                SET status = 'REDEEMED', redeemed_at = NOW(), user_id = $1
-               FROM picked
-              WHERE t.id = picked.id AND t.status = 'AVAILABLE' AND t.expires_at > NOW()
-              RETURNING t.id, t.reward_minutes`,
-            [sessionUser.id, deviceHash, limit]
-          );
+      const txResult = await dbTransaction(async (txQuery) => {
+        stage = "tx_resolve_user";
+        const sessionUser = auth
+          ? { id: auth.userId, username: auth.username, role: auth.role, is_active: auth.isActive }
+          : await getOrCreateGuestUserForDevice(deviceHash, txQuery);
 
-      if (claimedRes.rows.length === 0) {
+        stage = "tx_claim_tickets";
+        const claimedRes = auth
+          ? await txQuery<{ id: string; reward_minutes: number }>(
+              `WITH picked AS (
+                 SELECT id
+                   FROM ks_access_tickets
+                  WHERE (user_id = $1 OR device_id_hash = $2)
+                    AND status = 'AVAILABLE'
+                    AND expires_at > NOW()
+                  ORDER BY expires_at ASC, issued_at ASC
+                  LIMIT $3
+                  FOR UPDATE SKIP LOCKED
+               )
+               UPDATE ks_access_tickets t
+                  SET status = 'REDEEMED', redeemed_at = NOW(), user_id = $1
+                 FROM picked
+                WHERE t.id = picked.id AND t.status = 'AVAILABLE' AND t.expires_at > NOW()
+                RETURNING t.id, t.reward_minutes`,
+              [sessionUser.id, deviceHash, limit]
+            )
+          : await txQuery<{ id: string; reward_minutes: number }>(
+              `WITH picked AS (
+                 SELECT id
+                   FROM ks_access_tickets
+                  WHERE device_id_hash = $2
+                    AND status = 'AVAILABLE'
+                    AND expires_at > NOW()
+                  ORDER BY expires_at ASC, issued_at ASC
+                  LIMIT $3
+                  FOR UPDATE SKIP LOCKED
+               )
+               UPDATE ks_access_tickets t
+                  SET status = 'REDEEMED', redeemed_at = NOW(), user_id = $1
+                 FROM picked
+                WHERE t.id = picked.id AND t.status = 'AVAILABLE' AND t.expires_at > NOW()
+                RETURNING t.id, t.reward_minutes`,
+              [sessionUser.id, deviceHash, limit]
+            );
+
+        if (claimedRes.rows.length === 0) {
+          return { kind: "none" as const };
+        }
+
+        const redeemedIds = claimedRes.rows.map((r) => String(r.id));
+        const totalMinutes = claimedRes.rows.reduce((sum, r) => sum + Math.max(0, Number(r.reward_minutes)), 0);
+        if (totalMinutes <= 0) {
+          throw new Error("NO_VALID_MINUTES");
+        }
+
+        stage = "tx_issue_session";
+        const session = await issueTemporarySession(sessionUser, totalMinutes, txQuery);
+        await txQuery(
+          "UPDATE ks_access_tickets SET redeemed_session_id = $1 WHERE id = ANY($2::uuid[])",
+          [session.sessionId, redeemedIds]
+        );
+
+        stage = "tx_summary";
+        const state = await loadTicketSummary(auth, deviceHash, txQuery);
+        return {
+          kind: "ok" as const,
+          payload: {
+            ...session,
+            redeemedTicketId: redeemedIds[0],
+            redeemedTicketIds: redeemedIds,
+            redeemedCount: redeemedIds.length,
+            rewardMinutes: totalMinutes,
+            summary: state.summary,
+          },
+        };
+      });
+
+      if (txResult.kind === "none") {
         res.status(409).json({
           error: "No available tickets to redeem. Watch Ads to Earn Tickets first.",
           code: "NO_AVAILABLE_TICKETS",
@@ -1857,36 +2167,31 @@ export function createApp(deps: AppDependencies = {}): Express {
         return;
       }
 
-      const redeemedIds = claimedRes.rows.map((r) => String(r.id));
-      const totalMinutes = claimedRes.rows.reduce((sum, r) => sum + Math.max(0, Number(r.reward_minutes)), 0);
-      if (totalMinutes <= 0) {
+      res.json(txResult.payload);
+    } catch (err) {
+      if (err instanceof Error && err.message === "NO_VALID_MINUTES") {
         res.status(409).json({ error: "No valid access minutes available.", code: "NO_AVAILABLE_TICKETS" });
         return;
       }
-
-      const session = await issueTemporarySession(sessionUser, totalMinutes);
-      await dbQuery(
-        "UPDATE ks_access_tickets SET redeemed_session_id = $1 WHERE id = ANY($2::uuid[])",
-        [session.sessionId, redeemedIds]
+      const classified = classifyDbError(err, "REDEEM_FAILED", "Unable to redeem tickets");
+      console.error(
+        JSON.stringify({
+          event: "redeem_available_failed",
+          stage,
+          code: classified.code,
+          pgCode: classified.pgCode,
+          status: classified.status,
+        })
       );
-
-      const state = await loadTicketSummary(auth, deviceHash);
-      res.json({
-        ...session,
-        redeemedTicketId: redeemedIds[0],
-        redeemedTicketIds: redeemedIds,
-        redeemedCount: redeemedIds.length,
-        rewardMinutes: totalMinutes,
-        summary: state.summary,
-      });
-    } catch (err) {
-      console.error("Redeem available tickets error", err instanceof Error ? err.message : "unknown");
-      res.status(500).json({ error: "Unable to redeem tickets", code: "REDEEM_FAILED" });
+      res.status(classified.status).json({ error: classified.error, code: classified.code });
     }
   });
 
   app.get("/v1/tickets/me", async (req, res) => {
+    let stage = "schema";
     try {
+      await ensureTicketSchema();
+      stage = "auth";
       const auth = await tryResolveOptionalAuth(req);
       const rawDeviceId = typeof req.headers["x-device-id"] === "string"
         ? req.headers["x-device-id"].trim()
@@ -1899,12 +2204,22 @@ export function createApp(deps: AppDependencies = {}): Express {
         return;
       }
 
+      stage = "summary";
       const deviceHash = isValidDeviceId(rawDeviceId) ? sha256Hex(rawDeviceId) : null;
       const state = await loadTicketSummary(auth, deviceHash);
       res.json(state);
     } catch (err) {
-      console.error("Ticket lookup error", err instanceof Error ? err.message : "unknown");
-      res.status(500).json({ error: "Unable to load tickets", code: "TICKET_LOOKUP_FAILED" });
+      const classified = classifyDbError(err, "TICKET_LOOKUP_FAILED", "Unable to load tickets");
+      console.error(
+        JSON.stringify({
+          event: "ticket_lookup_failed",
+          stage,
+          code: classified.code,
+          pgCode: classified.pgCode,
+          status: classified.status,
+        })
+      );
+      res.status(classified.status).json({ error: classified.error, code: classified.code });
     }
   });
 

@@ -29,10 +29,15 @@ export function createNeonFetchHandler(expressApp: ReturnType<typeof createApp> 
       request.headers.forEach((value, key) => {
         req.headers[key.toLowerCase()] = value;
       });
-      if (bodyBuffer && bodyBuffer.length > 0 && !req.headers["content-length"]) {
-        req.headers["content-length"] = String(bodyBuffer.length);
+      if (!req.headers.host) {
+        req.headers.host = url.host;
       }
-      if (bodyBuffer) {
+      if (bodyBuffer !== undefined) {
+        // Fetch request.arrayBuffer() already decodes gzip/deflate and chunked bodies;
+        // stale content-encoding / transfer-encoding / content-length breaks express.json().
+        delete req.headers["content-encoding"];
+        delete req.headers["transfer-encoding"];
+        req.headers["content-length"] = String(bodyBuffer.length);
         req.push(bodyBuffer);
       }
       req.push(null);

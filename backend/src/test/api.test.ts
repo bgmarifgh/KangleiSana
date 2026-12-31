@@ -5,7 +5,7 @@ import http from "node:http";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { createApp, hashPassword, sha256Hex } from "../app.js";
-import type { DbQueryFn } from "../db.js";
+import { ensureRewardTicketSchema, type DbQueryFn } from "../db.js";
 import { createNeonFetchHandler } from "../neon-function.js";
 import {
   clampPresignTtl,
@@ -2154,5 +2154,288 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
         err.diagnostic.stage === "config" &&
         err.diagnostic.project === "bgmCloud-04"
     );
+  });
+
+  it("handles reward claims end-to-end: auth/guest claims, duplicate protection, expired sessions, invalid payloads, DB rollbacks, schema ensure, and Neon Fetch headers", async () => {
+    resetState(true);
+
+    // Pre-seed existing ticket balance to verify existing data is strictly preserved
+    accessTickets.push({
+      id: "preexisting-ticket-01",
+      ticket_code_hash: sha256Hex("KS-PREV-0000-1111"),
+      ticket_code_masked: "KS-****-****-1111",
+      user_id: userId,
+      device_id_hash: sha256Hex("device-reward-reliability-01"),
+      package_id: "PACK_1",
+      reward_minutes: 1,
+      status: "AVAILABLE",
+      issued_at: new Date(Date.now() - 60_000),
+      redeemed_at: null,
+      expires_at: new Date(Date.now() + 86_400_000),
+      redeemed_session_id: null,
+    });
+
+    // 1. ensureRewardTicketSchema creates missing tables cleanly and is a no-op once present
+    const ddlCalls: string[] = [];
+    let schemaExists = false;
+    await ensureRewardTicketSchema(async (sql) => {
+      if (sql.includes("to_regclass")) {
+        return {
+          rows: [
+            {
+              batches: schemaExists ? "ks_ticket_batches" : null,
+              completions: schemaExists ? "ks_reward_completions" : null,
+              tickets: schemaExists ? "ks_access_tickets" : null,
+              has_redeemed_session: schemaExists,
+            } as never,
+          ],
+        };
+      }
+      ddlCalls.push(sql);
+      return { rows: [] };
+    });
+    assert.ok(ddlCalls.some((s) => s.includes("CREATE TABLE IF NOT EXISTS ks_ticket_batches")));
+    assert.ok(ddlCalls.some((s) => s.includes("CREATE TABLE IF NOT EXISTS ks_reward_completions")));
+    assert.ok(ddlCalls.some((s) => s.includes("CREATE TABLE IF NOT EXISTS ks_access_tickets")));
+
+    const ddlCallsSecondPass: string[] = [];
+    schemaExists = true;
+    await ensureRewardTicketSchema(async (sql) => {
+      if (sql.includes("to_regclass")) {
+        return {
+          rows: [
+            {
+              batches: "ks_ticket_batches",
+              completions: "ks_reward_completions",
+              tickets: "ks_access_tickets",
+              has_redeemed_session: true,
+            } as never,
+          ],
+        };
+      }
+      ddlCallsSecondPass.push(sql);
+      return { rows: [] };
+    });
+    assert.equal(ddlCallsSecondPass.length, 0);
+
+    // 2. Transactional rollback on mid-claim DB failure (no orphaned ks_reward_completions blocking retry!)
+    let failTicketInsertOnce = true;
+    const txWrapper = async <T,>(fn: (txQuery: DbQueryFn) => Promise<T>): Promise<T> => {
+      const snapBatches = ticketBatches.map((b) => ({ ...b }));
+      const snapCompletions = new Map(rewardCompletions);
+      const snapTickets = accessTickets.map((t) => ({ ...t }));
+      try {
+        return await fn(async (sql, params) => {
+          if (failTicketInsertOnce && sql.replace(/\s+/g, " ").trim().startsWith("INSERT INTO ks_access_tickets")) {
+            failTicketInsertOnce = false;
+            const err = new Error("Simulated mid-transaction ticket insert failure") as Error & { code?: string };
+            err.code = "57P01";
+            throw err;
+          }
+          return fakeQuery(sql, params);
+        });
+      } catch (e) {
+        ticketBatches = snapBatches;
+        rewardCompletions = snapCompletions;
+        accessTickets = snapTickets;
+        throw e;
+      }
+    };
+
+    const txApp = createApp({
+      dbQuery: fakeQuery,
+      dbTransaction: txWrapper,
+      storage: fakeStorage,
+      env: {
+        NEON_DATABASE_URL: `postgresql://user:${dummyEnvSecret}@ep-test.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`,
+        BGMCLOUD_API_SECRET: dummyEnvSecret,
+        AUTH_SESSION_SECRET: dummyEnvSecret,
+        ADMIN_BOOTSTRAP_CODE: bootstrapCode,
+      },
+    });
+    const fetchTx = createNeonFetchHandler(txApp);
+
+    // Login as viewer
+    const loginRes = await fetchTx(
+      new Request("https://neon.example.com/v1/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ identifier: "viewer", password: secretUserPassword }),
+      })
+    );
+    assert.equal(loginRes.status, 200);
+    const { accessToken, sessionId } = (await loginRes.json()) as { accessToken: string; sessionId: string };
+
+    // First attempt fails mid-transaction -> returns 503 DB_UNAVAILABLE and rolls back
+    const failedMidTx = await fetchTx(
+      new Request("https://neon.example.com/bgmcloudapi/v1/free-access/tickets/earn", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          deviceId: "device-reward-reliability-01",
+          adUnitId: "Rewarded_Android",
+          completionToken: "tok-rollback-retry-1",
+          completed: true,
+          adState: "COMPLETED",
+        }),
+      })
+    );
+    assert.equal(failedMidTx.status, 503);
+    const failedMidJson = (await failedMidTx.json()) as { code: string };
+    assert.equal(failedMidJson.code, "DB_UNAVAILABLE");
+    assert.equal(accessTickets.length, 1, "Pre-existing ticket must be preserved after rollback");
+
+    // Retry with same completionToken + proxy-decoded gzip/length headers MUST succeed cleanly (200)
+    const rawJsonBody = JSON.stringify({
+      deviceId: "device-reward-reliability-01",
+      adUnitId: "Rewarded_Android",
+      completionToken: "tok-rollback-retry-1",
+      completed: true,
+      adState: "COMPLETED",
+    });
+    const retryRes = await fetchTx(
+      new Request("https://neon.example.com/bgmcloudapi/v1/free-access/tickets/earn", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Encoding": "gzip",
+          "Content-Length": "99999",
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: rawJsonBody,
+      })
+    );
+    assert.equal(retryRes.status, 200);
+    const earnOk = (await retryRes.json()) as {
+      availableTickets: number;
+      issuedTicket: { id: string; ticketCode: string; rewardMinutes: number; status: string };
+      summary: { available: number; total: number };
+      tickets: Array<{ id: string }>;
+      verifiedVia: string;
+    };
+    assert.equal(earnOk.availableTickets, 2);
+    assert.equal(earnOk.summary.available, 2);
+    assert.ok(earnOk.issuedTicket.id.length > 0);
+    assert.match(earnOk.issuedTicket.ticketCode, /^KS-/);
+    assert.equal(earnOk.issuedTicket.rewardMinutes, 1);
+    assert.equal(earnOk.issuedTicket.status, "AVAILABLE");
+    assert.equal(earnOk.verifiedVia, "CALLBACK_PROOF");
+
+    // 3. Duplicate replay of exact same completionToken is rejected with 409 DUPLICATE_REWARD_CALLBACK
+    const dupRes = await fetchTx(
+      new Request("https://neon.example.com/bgmcloudapi/v1/free-access/tickets/earn", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: rawJsonBody,
+      })
+    );
+    assert.equal(dupRes.status, 409);
+    const dupJson = (await dupRes.json()) as { code: string };
+    assert.equal(dupJson.code, "DUPLICATE_REWARD_CALLBACK");
+    assert.equal(accessTickets.filter((t) => t.status === "AVAILABLE").length, 2);
+
+    // 4. Invalid payload & malformed JSON checks
+    const invalidPayload = await fetchTx(
+      new Request("https://neon.example.com/v1/free-access/tickets/earn", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deviceId: "short", adUnitId: "", completionToken: "bad token" }),
+      })
+    );
+    assert.equal(invalidPayload.status, 400);
+
+    const malformedJson = await fetchTx(
+      new Request("https://neon.example.com/v1/free-access/tickets/earn", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{not-valid-json",
+      })
+    );
+    assert.equal(malformedJson.status, 400);
+
+    // 5. Expired / revoked session returns 401 INVALID_SESSION while preserving existing tickets
+    const sess = sessions.find((s) => s.id === sessionId)!;
+    sess.expires_at = new Date(Date.now() - 5_000);
+    const expiredSessRes = await fetchTx(
+      new Request("https://neon.example.com/v1/free-access/tickets/earn", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          deviceId: "device-reward-reliability-01",
+          adUnitId: "Rewarded_Android",
+          completionToken: "tok-after-expiry-1",
+          completed: true,
+        }),
+      })
+    );
+    assert.equal(expiredSessRes.status, 401);
+    const expiredJson = (await expiredSessRes.json()) as { code: string };
+    assert.equal(expiredJson.code, "INVALID_SESSION");
+    assert.equal(accessTickets.filter((t) => t.status === "AVAILABLE").length, 2);
+
+    // 6. DB connection error during auth check returns 503 DB_UNAVAILABLE (NOT false 401 INVALID_SESSION)
+    const outageApp = createApp({
+      dbQuery: async () => {
+        const err = new Error("Connection terminated unexpectedly") as Error & { code?: string };
+        err.code = "ECONNRESET";
+        throw err;
+      },
+      storage: fakeStorage,
+      env: { BGMCLOUD_API_SECRET: dummyEnvSecret, AUTH_SESSION_SECRET: dummyEnvSecret },
+    });
+    const fetchOutage = createNeonFetchHandler(outageApp);
+    const outageRes = await fetchOutage(
+      new Request("https://neon.example.com/v1/free-access/tickets/earn", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          deviceId: "device-reward-reliability-01",
+          adUnitId: "Rewarded_Android",
+          completionToken: "tok-during-outage-1",
+        }),
+      })
+    );
+    assert.equal(outageRes.status, 503);
+    const outageJson = (await outageRes.json()) as { code: string };
+    assert.equal(outageJson.code, "DB_UNAVAILABLE");
+
+    // 7. Missing schema / insufficient DDL privilege returns 503 DB_SCHEMA_MISSING
+    const schemaMissingApp = createApp({
+      dbQuery: fakeQuery,
+      ensureSchema: async () => {
+        const err = new Error("permission denied for schema public") as Error & { code?: string };
+        err.code = "42501";
+        throw err;
+      },
+      storage: fakeStorage,
+      env: { BGMCLOUD_API_SECRET: dummyEnvSecret, AUTH_SESSION_SECRET: dummyEnvSecret },
+    });
+    const fetchSchemaMissing = createNeonFetchHandler(schemaMissingApp);
+    const schemaMissingRes = await fetchSchemaMissing(
+      new Request("https://neon.example.com/v1/free-access/tickets/earn", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          deviceId: "device-reward-reliability-01",
+          adUnitId: "Rewarded_Android",
+          completionToken: "tok-schema-missing-1",
+        }),
+      })
+    );
+    assert.equal(schemaMissingRes.status, 503);
+    const schemaMissingJson = (await schemaMissingRes.json()) as { code: string };
+    assert.equal(schemaMissingJson.code, "DB_SCHEMA_MISSING");
   });
 });
