@@ -72,51 +72,101 @@ private class RoutingDataSource(
     }
 }
 
+/**
+ * Tuned Media3 buffer profiles for Snapdragon 675-class devices.
+ * Standard mode minimizes time-to-first-frame (TTFF) while capping RAM buffer overhead.
+ * Low Data Mode reduces maximum forward buffer and target bytes to save mobile data.
+ */
+data class PlayerBufferProfile(
+    val minBufferMs: Int,
+    val maxBufferMs: Int,
+    val bufferForPlaybackMs: Int,
+    val bufferForPlaybackAfterRebufferMs: Int,
+    val targetBufferBytes: Int
+) {
+    companion object {
+        val STANDARD = PlayerBufferProfile(
+            minBufferMs = 2_000,
+            maxBufferMs = 15_000,
+            bufferForPlaybackMs = 600,
+            bufferForPlaybackAfterRebufferMs = 1_500,
+            targetBufferBytes = 12 * 1024 * 1024
+        )
+        val LOW_DATA = PlayerBufferProfile(
+            minBufferMs = 4_000,
+            maxBufferMs = 10_000,
+            bufferForPlaybackMs = 1_500,
+            bufferForPlaybackAfterRebufferMs = 3_000,
+            targetBufferBytes = 6 * 1024 * 1024
+        )
+
+        fun forLowDataMode(lowDataMode: Boolean): PlayerBufferProfile =
+            if (lowDataMode) LOW_DATA else STANDARD
+    }
+}
+
 @OptIn(UnstableApi::class)
 object PlayerFactory {
 
     /**
      * Builds a MediaItem with a validated MIME hint only when known to be a real video container.
      * Extensionless or octet-stream archive files intentionally omit mimeType so ExoPlayer sniffs bytes.
+     * When [cacheKey] is provided (e.g. `VideoCacheManager.stableCacheKeyFor(videoId)`), segment caching
+     * stays valid across presigned S3 query-parameter rotations.
      */
     fun buildMediaItem(
         uriString: String,
         objectKey: String? = null,
-        contentType: String? = null
+        contentType: String? = null,
+        cacheKey: String? = null
     ): MediaItem {
         val hint = PlaybackDiagnostics.detectMimeTypeHint(objectKey, contentType)
         val builder = MediaItem.Builder().setUri(Uri.parse(uriString))
         if (!hint.isNullOrBlank()) {
             builder.setMimeType(hint)
         }
+        if (!cacheKey.isNullOrBlank() && !uriString.startsWith("${EncryptedChunkDataSource.SCHEME}://")) {
+            builder.setCustomCacheKey(cacheKey)
+        }
         return builder.build()
     }
 
     /**
-     * Creates a memory-disciplined ExoPlayer configured for smooth playback,
-     * limited preloading, Range-capable OkHttp streaming, and byte sniffing for extensionless objects.
+     * Creates a memory-disciplined ExoPlayer configured for fast startup,
+     * limited preloading, Range-capable OkHttp streaming, optional segment caching,
+     * and byte sniffing for extensionless objects.
      */
     fun create(
         context: Context,
         mediaOkHttpClient: OkHttpClient,
         cryptoManager: KeystoreCryptoManager,
-        descriptorProvider: (String) -> EncryptedPlaybackDescriptor?
+        descriptorProvider: (String) -> EncryptedPlaybackDescriptor?,
+        videoCacheManager: VideoCacheManager? = null,
+        lowDataMode: Boolean = false
     ): ExoPlayer {
+        val profile = PlayerBufferProfile.forLowDataMode(lowDataMode)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 2_500,
-                /* maxBufferMs = */ 12_000,
-                /* bufferForPlaybackMs = */ 1_000,
-                /* bufferForPlaybackAfterRebufferMs = */ 2_000
+                /* minBufferMs = */ profile.minBufferMs,
+                /* maxBufferMs = */ profile.maxBufferMs,
+                /* bufferForPlaybackMs = */ profile.bufferForPlaybackMs,
+                /* bufferForPlaybackAfterRebufferMs = */ profile.bufferForPlaybackAfterRebufferMs
             )
+            .setTargetBufferBytes(profile.targetBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
         val httpFactory = OkHttpDataSource.Factory(mediaOkHttpClient)
             .setUserAgent("KangleiSana-Android/1.0")
 
+        val networkFactory: DataSource.Factory = if (videoCacheManager != null) {
+            videoCacheManager.wrapDataSourceFactory(httpFactory)
+        } else {
+            httpFactory
+        }
+
         val routingFactory = RoutingDataSource.Factory(
-            networkFactory = httpFactory,
+            networkFactory = networkFactory,
             encryptedFactory = EncryptedChunkDataSource.Factory(cryptoManager, descriptorProvider)
         )
 

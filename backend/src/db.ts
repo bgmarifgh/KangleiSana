@@ -127,9 +127,54 @@ const REWARD_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_ks_free_access_device ON ks_free_access_profiles(device_id_hash)`,
 ];
 
+const VERSION_AND_ANALYTICS_SCHEMA_STATEMENTS: readonly string[] = [
+  `ALTER TABLE ks_sessions ADD COLUMN IF NOT EXISTS app_version TEXT`,
+  `CREATE TABLE IF NOT EXISTS ks_version_policy (
+      id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+      enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      latest_version TEXT NOT NULL DEFAULT '1.0.0',
+      min_supported_version TEXT NOT NULL DEFAULT '1.0.0',
+      update_message TEXT NOT NULL DEFAULT 'A new version of KangleiSana is required to continue. Please update to the latest version.',
+      download_url TEXT,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_by_user_id UUID REFERENCES ks_users(id) ON DELETE SET NULL,
+      updated_by_username TEXT
+  )`,
+  `INSERT INTO ks_version_policy (id) VALUES (1) ON CONFLICT (id) DO NOTHING`,
+  `CREATE TABLE IF NOT EXISTS ks_blocked_versions (
+      version TEXT PRIMARY KEY,
+      reason TEXT,
+      blocked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      blocked_by_user_id UUID REFERENCES ks_users(id) ON DELETE SET NULL,
+      blocked_by_username TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS ks_streaming_analytics (
+      id UUID PRIMARY KEY,
+      event_type TEXT NOT NULL CHECK (
+          event_type IN ('STARTUP', 'BUFFERING', 'ERROR', 'URL_REFRESH', 'RECOVERY')
+      ),
+      video_id TEXT,
+      startup_ms INT,
+      ttff_ms INT,
+      buffer_duration_ms INT,
+      buffer_count INT,
+      http_status INT,
+      error_category TEXT,
+      refresh_attempts INT,
+      recovery_success BOOLEAN,
+      low_data_mode BOOLEAN NOT NULL DEFAULT FALSE,
+      app_version TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ks_sessions_app_version ON ks_sessions(app_version)`,
+  `CREATE INDEX IF NOT EXISTS idx_ks_streaming_analytics_created ON ks_streaming_analytics(created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ks_streaming_analytics_event ON ks_streaming_analytics(event_type, created_at DESC)`,
+];
+
 /**
- * Safely checks whether additive reward-ticket tables exist and creates any missing
- * tables/columns/indexes non-destructively (IF NOT EXISTS). Never modifies or deletes existing data.
+ * Safely checks whether additive reward-ticket, version-control, and analytics tables exist
+ * and creates any missing tables/columns/indexes non-destructively (IF NOT EXISTS).
+ * Never modifies or deletes existing data.
  */
 export async function ensureRewardTicketSchema(dbQuery: DbQueryFn): Promise<void> {
   const probe = await dbQuery<{
@@ -160,4 +205,33 @@ export async function ensureRewardTicketSchema(dbQuery: DbQueryFn): Promise<void
     await dbQuery(stmt);
   }
 }
+
+export async function ensureVersionAndAnalyticsSchema(dbQuery: DbQueryFn): Promise<void> {
+  const probe = await dbQuery<{
+    version_policy: string | null;
+    blocked_versions: string | null;
+    streaming_analytics: string | null;
+    has_app_version: boolean;
+  }>(
+    `SELECT
+       to_regclass('public.ks_version_policy')::text AS version_policy,
+       to_regclass('public.ks_blocked_versions')::text AS blocked_versions,
+       to_regclass('public.ks_streaming_analytics')::text AS streaming_analytics,
+       EXISTS (
+         SELECT 1
+           FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'ks_sessions'
+            AND column_name = 'app_version'
+       ) AS has_app_version`
+  );
+  const row = probe.rows[0];
+  if (row?.version_policy && row?.blocked_versions && row?.streaming_analytics && row?.has_app_version) {
+    return;
+  }
+  for (const stmt of VERSION_AND_ANALYTICS_SCHEMA_STATEMENTS) {
+    await dbQuery(stmt);
+  }
+}
+
 

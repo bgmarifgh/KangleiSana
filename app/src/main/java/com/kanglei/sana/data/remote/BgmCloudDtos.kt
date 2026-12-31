@@ -369,3 +369,109 @@ data class RedeemAvailableTicketsResponse(
     val hasExistingSecretKey: Boolean = false
 )
 
+@JsonClass(generateAdapter = true)
+data class VersionCheckResponse(
+    val versionControlEnabled: Boolean = false,
+    val clientVersion: String? = null,
+    val allowed: Boolean = true,
+    val blocked: Boolean = false,
+    val reason: String? = null,
+    val latestVersion: String = "1.0.0",
+    val minSupportedVersion: String = "1.0.0",
+    val updateMessage: String = "A newer version of KangleiSana is required to continue.",
+    val downloadUrl: String? = null,
+    val serverTimeEpochMs: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class VersionPolicyDto(
+    val enabled: Boolean = false,
+    val latestVersion: String = "1.0.0",
+    val minSupportedVersion: String = "1.0.0",
+    val updateMessage: String = "A newer version of KangleiSana is required to continue.",
+    val downloadUrl: String? = null,
+    val updatedAtEpochMs: Long = 0L,
+    val updatedBy: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class BlockedVersionDto(
+    val version: String,
+    val reason: String? = null,
+    val blockedAtEpochMs: Long = 0L,
+    val blockedBy: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class VersionDistributionDto(
+    val appVersion: String,
+    val userCount: Int,
+    val sessionCount: Int
+)
+
+@JsonClass(generateAdapter = true)
+data class AdminVersionPolicyResponse(
+    val policy: VersionPolicyDto,
+    val blockedVersions: List<BlockedVersionDto> = emptyList(),
+    val versionDistribution: List<VersionDistributionDto> = emptyList(),
+    val serverTimeEpochMs: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class UpdateVersionPolicyRequest(
+    val enabled: Boolean,
+    val latestVersion: String,
+    val minSupportedVersion: String,
+    val updateMessage: String,
+    val downloadUrl: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class BlockVersionRequest(
+    val version: String,
+    val reason: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class StreamingAnalyticsEventDto(
+    val eventType: String,
+    val startupMs: Long? = null,
+    val rebufferCount: Int? = null,
+    val rebufferDurationMs: Long? = null,
+    val errorCategory: String? = null,
+    val lowDataMode: Boolean = false,
+    val storageProject: String? = null,
+    val networkType: String? = null,
+    val occurredAtEpochMs: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class StreamingAnalyticsBatchRequest(
+    val events: List<StreamingAnalyticsEventDto>
+)
+
+@JsonClass(generateAdapter = true)
+data class StreamingAnalyticsIngestResponse(
+    val accepted: Int = 0
+)
+
+@JsonClass(generateAdapter = true)
+data class StreamingErrorCountDto(
+    val category: String,
+    val count: Int
+)
+
+@JsonClass(generateAdapter = true)
+data class StreamingAnalyticsSummaryDto(
+    val windowHours: Int = 24,
+    val totalEvents: Int = 0,
+    val startupCount: Int = 0,
+    val avgStartupMs: Long = 0L,
+    val bufferingEvents: Int = 0,
+    val totalRebufferDurationMs: Long = 0L,
+    val errorEvents: Int = 0,
+    val urlRefreshEvents: Int = 0,
+    val recoveryEvents: Int = 0,
+    val lowDataModeSharePct: Int = 0,
+    val topErrors: List<StreamingErrorCountDto> = emptyList()
+)

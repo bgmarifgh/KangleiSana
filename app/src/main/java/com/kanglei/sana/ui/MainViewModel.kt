@@ -23,16 +23,22 @@ import com.kanglei.sana.data.local.SavedVideoEntity
 import com.kanglei.sana.data.local.WatchedHistoryEntity
 import com.kanglei.sana.data.remote.AdminOverviewResponse
 import com.kanglei.sana.data.remote.AdminUserDto
+import com.kanglei.sana.data.remote.AdminVersionPolicyResponse
 import com.kanglei.sana.data.remote.BackendControlsDto
 import com.kanglei.sana.data.remote.IssuedTicketDto
 import com.kanglei.sana.data.remote.PublicConfigResponse
+import com.kanglei.sana.data.remote.StreamingAnalyticsSummaryDto
 import com.kanglei.sana.data.remote.TicketBatchDto
 import com.kanglei.sana.data.remote.TicketRecordDto
 import com.kanglei.sana.data.remote.TicketSummaryDto
+import com.kanglei.sana.data.remote.UpdateVersionPolicyRequest
 import com.kanglei.sana.data.repository.KangleiSanaRepository
 import com.kanglei.sana.data.repository.RepoResult
 import com.kanglei.sana.data.repository.StreamUrlTicket
+import com.kanglei.sana.data.repository.VersionBlockInfo
 import com.kanglei.sana.player.MediaKind
+import com.kanglei.sana.player.MediaThumbnailLoader
+import com.kanglei.sana.player.VideoCacheManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -129,7 +135,17 @@ data class MainUiState(
     val isTemporarySession: Boolean = false,
     val tempAccessRemainingMs: Long = 0L,
     val canCreateAccount: Boolean = false,
-    val newlyIssuedSecretKey: String? = null
+    val newlyIssuedSecretKey: String? = null,
+    val lowDataMode: Boolean = false,
+    val videoCacheLimitMb: Int = HomePreferencesStore.DEFAULT_VIDEO_CACHE_LIMIT_MB,
+    val videoCacheUsageBytes: Long = 0L,
+    val thumbnailCacheUsageBytes: Long = 0L,
+    val versionBlock: VersionBlockInfo? = null,
+    val versionCheckLoading: Boolean = false,
+    val adminVersionPolicy: AdminVersionPolicyResponse? = null,
+    val adminStreamingAnalytics: StreamingAnalyticsSummaryDto? = null,
+    val versionActionStatus: String? = null,
+    val versionActionError: String? = null
 ) {
     val resolvedOwnerContactDestination: String?
         get() = publicConfig?.ownerContactDestination?.takeIf { it.isNotBlank() }
@@ -155,7 +171,10 @@ class MainViewModel(
     val adsManager: UnityAdsManager,
     private val playbackStateStore: SecurePlaybackStateStore? = null,
     private val homePreferencesStore: HomePreferencesStore? = null,
-    private val deviceIdStore: DeviceIdStore? = null
+    private val deviceIdStore: DeviceIdStore? = null,
+    private val videoCacheManager: VideoCacheManager? = null,
+    private val mediaThumbnailLoader: MediaThumbnailLoader? = null,
+    private val onLowDataModeChanged: ((Boolean) -> Unit)? = null
 ) : ViewModel() {
 
     // Dedicated non-cancellable scope so state flushes during onPause/onStop finish cleanly
@@ -240,6 +259,13 @@ class MainViewModel(
             val savedLayout = runCatching {
                 homePreferencesStore?.getLayoutMode()
             }.getOrNull() ?: HomeLayoutMode.GRID
+            val savedLowData = runCatching {
+                homePreferencesStore?.getLowDataMode()
+            }.getOrNull() ?: false
+            val savedCacheLimitMb = runCatching {
+                homePreferencesStore?.getVideoCacheLimitMb()
+            }.getOrNull() ?: HomePreferencesStore.DEFAULT_VIDEO_CACHE_LIMIT_MB
+            onLowDataModeChanged?.invoke(savedLowData)
             val persistedDeadline = runCatching { deviceIdStore?.readActiveTicketDeadline() }.getOrNull()
             val persistedRemainingMs = if (persistedDeadline != null) {
                 val grantedMs = (persistedDeadline.serverExpiresAtEpochMs - persistedDeadline.serverTimeAtSyncEpochMs)
@@ -258,12 +284,16 @@ class MainViewModel(
                     session = null,
                     bootChecked = true,
                     homeLayoutMode = savedLayout,
+                    lowDataMode = savedLowData,
+                    videoCacheLimitMb = savedCacheLimitMb,
                     tempAccessRemainingMs = persistedRemainingMs,
                     isTemporarySession = false,
                     canCreateAccount = false,
                     configReadiness = BackendConfig.readiness()
                 )
             }
+            refreshCacheUsage()
+            checkAppVersion()
             refreshPublicConfig()
             refreshTickets()
         }
@@ -280,6 +310,113 @@ class MainViewModel(
                 is RepoResult.Success -> _uiState.update { it.copy(publicConfig = res.data) }
                 is RepoResult.Failure -> Unit
             }
+        }
+    }
+
+    /**
+     * Checks the remote version policy from the backend.
+     * - Admins always bypass client-side blocking (server also verifies DB role == ADMIN).
+     * - Fails safely on transient network outages so healthy users are not locked out offline.
+     */
+    fun checkAppVersion(manual: Boolean = false) {
+        if (!repository.isBackendConfigured) return
+        if (_uiState.value.session?.isAdmin == true) {
+            _uiState.update { it.copy(versionBlock = null, versionCheckLoading = false) }
+            return
+        }
+        viewModelScope.launch {
+            if (manual) {
+                _uiState.update { it.copy(versionCheckLoading = true) }
+            }
+            when (val res = repository.checkAppVersion()) {
+                is RepoResult.Success -> {
+                    val data = res.data
+                    val block = if (data.blocked && _uiState.value.session?.isAdmin != true) {
+                        VersionBlockInfo(
+                            currentVersion = data.clientVersion,
+                            latestVersion = data.latestVersion,
+                            minSupportedVersion = data.minSupportedVersion,
+                            updateMessage = data.updateMessage,
+                            downloadUrl = data.downloadUrl?.takeIf { it.startsWith("https://") },
+                            reason = data.reason
+                        )
+                    } else {
+                        null
+                    }
+                    _uiState.update {
+                        it.copy(
+                            versionBlock = block,
+                            versionCheckLoading = false
+                        )
+                    }
+                }
+                is RepoResult.Failure -> {
+                    val block = res.versionBlock?.takeIf { _uiState.value.session?.isAdmin != true }
+                    _uiState.update {
+                        it.copy(
+                            versionBlock = block ?: it.versionBlock.takeIf { res.versionBlock != null },
+                            versionCheckLoading = false
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleFailureVersionBlock(failure: RepoResult.Failure): Boolean {
+        val block = failure.versionBlock ?: return false
+        if (_uiState.value.session?.isAdmin == true) return false
+        _uiState.update {
+            it.copy(
+                versionBlock = block,
+                activePlayer = null,
+                catalogLoading = false,
+                catalogLoadingMore = false,
+                authLoading = false
+            )
+        }
+        return true
+    }
+
+    fun setLowDataMode(enabled: Boolean) {
+        _uiState.update { it.copy(lowDataMode = enabled) }
+        onLowDataModeChanged?.invoke(enabled)
+        val store = homePreferencesStore ?: return
+        persistenceScope.launch {
+            runCatching { store.setLowDataMode(enabled) }
+        }
+    }
+
+    fun setVideoCacheLimitMb(limitMb: Int) {
+        val safe = HomePreferencesStore.sanitizeCacheLimitMb(limitMb)
+        _uiState.update { it.copy(videoCacheLimitMb = safe) }
+        val store = homePreferencesStore
+        persistenceScope.launch {
+            runCatching { store?.setVideoCacheLimitMb(safe) }
+            runCatching { videoCacheManager?.setCacheLimitMb(safe) }
+            refreshCacheUsage()
+        }
+    }
+
+    fun refreshCacheUsage() {
+        persistenceScope.launch {
+            val videoBytes = runCatching { videoCacheManager?.getCacheUsageBytes() ?: 0L }.getOrDefault(0L)
+            val thumbBytes = runCatching { mediaThumbnailLoader?.getCacheUsageBytes() ?: 0L }.getOrDefault(0L)
+            _uiState.update {
+                it.copy(
+                    videoCacheUsageBytes = videoBytes,
+                    thumbnailCacheUsageBytes = thumbBytes
+                )
+            }
+        }
+    }
+
+    fun clearMediaCaches() {
+        viewModelScope.launch {
+            runCatching { videoCacheManager?.clearCache() }
+            runCatching { mediaThumbnailLoader?.clearCache() }
+            refreshCacheUsage()
+            _uiState.update { it.copy(statusBanner = "Video and thumbnail cache cleared.") }
         }
     }
 
@@ -792,7 +929,9 @@ class MainViewModel(
             when (val result = repository.login(identifier, password)) {
                 is RepoResult.Success -> onAuthenticated(result.data)
                 is RepoResult.Failure -> {
-                    _uiState.update { it.copy(authLoading = false, authError = result.message) }
+                    if (!handleFailureVersionBlock(result)) {
+                        _uiState.update { it.copy(authLoading = false, authError = result.message) }
+                    }
                 }
             }
         }
@@ -844,7 +983,9 @@ class MainViewModel(
                     onAuthenticated(session)
                 }
                 is RepoResult.Failure -> {
-                    _uiState.update { it.copy(authLoading = false, authError = result.message) }
+                    if (!handleFailureVersionBlock(result)) {
+                        _uiState.update { it.copy(authLoading = false, authError = result.message) }
+                    }
                 }
             }
         }
@@ -864,6 +1005,7 @@ class MainViewModel(
                     session = session,
                     authLoading = false,
                     authError = null,
+                    versionBlock = if (session.isAdmin) null else it.versionBlock,
                     currentRoute = AppRoute.HOME,
                     routeStack = listOf(AppRoute.HOME)
                 )
@@ -899,6 +1041,7 @@ class MainViewModel(
                 session = session,
                 authLoading = false,
                 authError = null,
+                versionBlock = if (session.isAdmin) null else it.versionBlock,
                 selectedBucket = safeBucket,
                 searchQuery = saved.catalogSearchQuery,
                 catalogScrollIndex = saved.catalogScrollIndex,
@@ -1346,10 +1489,10 @@ class MainViewModel(
                     }
                 }
                 is RepoResult.Failure -> {
-                    if (res.requiresReauth) {
-                        lockForReauthentication(reason = res.message)
-                    } else {
-                        _uiState.update {
+                    when {
+                        handleFailureVersionBlock(res) -> Unit
+                        res.requiresReauth -> lockForReauthentication(reason = res.message)
+                        else -> _uiState.update {
                             it.copy(catalogLoadingMore = false, statusBanner = res.message)
                         }
                     }
@@ -1384,10 +1527,10 @@ class MainViewModel(
                 }
             }
             is RepoResult.Failure -> {
-                if (res.requiresReauth) {
-                    lockForReauthentication(reason = res.message)
-                } else {
-                    _uiState.update {
+                when {
+                    handleFailureVersionBlock(res) -> Unit
+                    res.requiresReauth -> lockForReauthentication(reason = res.message)
+                    else -> _uiState.update {
                         it.copy(catalogLoading = false, statusBanner = res.message)
                     }
                 }
@@ -1410,10 +1553,10 @@ class MainViewModel(
                 res.data
             }
             is RepoResult.Failure -> {
-                if (res.requiresReauth) {
-                    lockForReauthentication(reason = res.message)
-                } else {
-                    _uiState.update { it.copy(statusBanner = res.message) }
+                when {
+                    handleFailureVersionBlock(res) -> Unit
+                    res.requiresReauth -> lockForReauthentication(reason = res.message)
+                    else -> _uiState.update { it.copy(statusBanner = res.message) }
                 }
                 null
             }
@@ -1557,8 +1700,11 @@ class MainViewModel(
             _uiState.update { it.copy(adminLoading = true) }
             val overview = repository.fetchAdminOverview()
             val users = repository.fetchAdminUsers()
+            val versionPolicy = repository.fetchAdminVersionPolicy()
+            val streamingAnalytics = repository.fetchAdminStreamingAnalytics()
             val reauthErr = (overview as? RepoResult.Failure)?.takeIf { it.requiresReauth }?.message
                 ?: (users as? RepoResult.Failure)?.takeIf { it.requiresReauth }?.message
+                ?: (versionPolicy as? RepoResult.Failure)?.takeIf { it.requiresReauth }?.message
             if (reauthErr != null) {
                 lockForReauthentication(reason = reauthErr)
                 return@launch
@@ -1568,11 +1714,112 @@ class MainViewModel(
                     adminLoading = false,
                     adminOverview = (overview as? RepoResult.Success)?.data ?: state.adminOverview,
                     adminUsers = (users as? RepoResult.Success)?.data ?: state.adminUsers,
+                    adminVersionPolicy = (versionPolicy as? RepoResult.Success)?.data ?: state.adminVersionPolicy,
+                    adminStreamingAnalytics = (streamingAnalytics as? RepoResult.Success)?.data ?: state.adminStreamingAnalytics,
                     statusBanner = (overview as? RepoResult.Failure)?.message
                         ?: (users as? RepoResult.Failure)?.message
                 )
             }
         }
+    }
+
+    fun saveAdminVersionPolicy(
+        enabled: Boolean,
+        latestVersion: String,
+        minSupportedVersion: String,
+        updateMessage: String,
+        downloadUrl: String?
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(adminLoading = true, versionActionError = null, versionActionStatus = null) }
+            val cleanedUrl = downloadUrl?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanedUrl != null && !cleanedUrl.startsWith("https://")) {
+                _uiState.update {
+                    it.copy(
+                        adminLoading = false,
+                        versionActionError = "Download URL must start with https://"
+                    )
+                }
+                return@launch
+            }
+            val res = repository.updateAdminVersionPolicy(
+                UpdateVersionPolicyRequest(
+                    enabled = enabled,
+                    latestVersion = latestVersion.trim(),
+                    minSupportedVersion = minSupportedVersion.trim(),
+                    updateMessage = updateMessage.trim(),
+                    downloadUrl = cleanedUrl
+                )
+            )
+            when (res) {
+                is RepoResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            adminLoading = false,
+                            adminVersionPolicy = res.data,
+                            versionActionStatus = "Version policy saved."
+                        )
+                    }
+                }
+                is RepoResult.Failure -> {
+                    if (res.requiresReauth) lockForReauthentication(res.message)
+                    else _uiState.update {
+                        it.copy(adminLoading = false, versionActionError = res.message)
+                    }
+                }
+            }
+        }
+    }
+
+    fun blockAppVersion(version: String, reason: String?) {
+        val clean = version.trim()
+        if (clean.isEmpty()) {
+            _uiState.update { it.copy(versionActionError = "Enter a version number to block.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(adminLoading = true, versionActionError = null, versionActionStatus = null) }
+            when (val res = repository.blockAppVersion(clean, reason)) {
+                is RepoResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            adminLoading = false,
+                            adminVersionPolicy = res.data,
+                            versionActionStatus = "Blocked version $clean."
+                        )
+                    }
+                }
+                is RepoResult.Failure -> {
+                    if (res.requiresReauth) lockForReauthentication(res.message)
+                    else _uiState.update { it.copy(adminLoading = false, versionActionError = res.message) }
+                }
+            }
+        }
+    }
+
+    fun unblockAppVersion(version: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(adminLoading = true, versionActionError = null, versionActionStatus = null) }
+            when (val res = repository.unblockAppVersion(version)) {
+                is RepoResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            adminLoading = false,
+                            adminVersionPolicy = res.data,
+                            versionActionStatus = "Unblocked version $version."
+                        )
+                    }
+                }
+                is RepoResult.Failure -> {
+                    if (res.requiresReauth) lockForReauthentication(res.message)
+                    else _uiState.update { it.copy(adminLoading = false, versionActionError = res.message) }
+                }
+            }
+        }
+    }
+
+    fun clearVersionActionFeedback() {
+        _uiState.update { it.copy(versionActionStatus = null, versionActionError = null) }
     }
 
     fun updateControls(dto: BackendControlsDto) {
@@ -1639,7 +1886,10 @@ class MainViewModel(
         private val adsManager: UnityAdsManager,
         private val playbackStateStore: SecurePlaybackStateStore? = null,
         private val homePreferencesStore: HomePreferencesStore? = null,
-        private val deviceIdStore: DeviceIdStore? = null
+        private val deviceIdStore: DeviceIdStore? = null,
+        private val videoCacheManager: VideoCacheManager? = null,
+        private val mediaThumbnailLoader: MediaThumbnailLoader? = null,
+        private val onLowDataModeChanged: ((Boolean) -> Unit)? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1648,7 +1898,10 @@ class MainViewModel(
                 adsManager = adsManager,
                 playbackStateStore = playbackStateStore,
                 homePreferencesStore = homePreferencesStore,
-                deviceIdStore = deviceIdStore
+                deviceIdStore = deviceIdStore,
+                videoCacheManager = videoCacheManager,
+                mediaThumbnailLoader = mediaThumbnailLoader,
+                onLowDataModeChanged = onLowDataModeChanged
             ) as T
         }
     }

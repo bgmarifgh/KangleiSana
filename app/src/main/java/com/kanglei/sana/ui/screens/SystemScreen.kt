@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -34,9 +35,12 @@ import com.example.R
 import com.kanglei.sana.ads.UnityAdsDiagnostics
 import com.kanglei.sana.core.config.BackendConfig
 import com.kanglei.sana.core.config.ConfigReadiness
+import com.kanglei.sana.core.config.HomePreferencesStore
 import com.kanglei.sana.core.security.StoredSession
 import com.kanglei.sana.ui.components.CrimsonActionButton
 import com.kanglei.sana.ui.components.StateChip
+import com.kanglei.sana.ui.components.ToggleRow
+import com.kanglei.sana.ui.components.formatBytes
 import com.kanglei.sana.ui.components.formatRemaining
 import com.kanglei.sana.ui.theme.CrimsonDeep
 import com.kanglei.sana.ui.theme.MonoFontFamily
@@ -67,8 +71,19 @@ fun SystemScreen(
     newlyIssuedSecretKey: String? = null,
     onDismissSecretKey: () -> Unit = {},
     onRetryBanner: () -> Unit = {},
+    lowDataMode: Boolean = false,
+    videoCacheLimitMb: Int = HomePreferencesStore.DEFAULT_VIDEO_CACHE_LIMIT_MB,
+    videoCacheUsageBytes: Long = 0L,
+    thumbnailCacheUsageBytes: Long = 0L,
+    onToggleLowDataMode: (Boolean) -> Unit = {},
+    onSelectVideoCacheLimitMb: (Int) -> Unit = {},
+    onRefreshCacheUsage: () -> Unit = {},
+    onClearCaches: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
+    LaunchedEffect(Unit) {
+        onRefreshCacheUsage()
+    }
     val isAdmin = session?.isAdmin == true
     val context = LocalContext.current
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -166,6 +181,65 @@ fun SystemScreen(
                 } else {
                     Text("No active session", style = MaterialTheme.typography.bodyMedium)
                 }
+            }
+        }
+
+        // User-facing Playback & Data optimization controls (no internal/admin settings exposed)
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, CrimsonDeep)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.playback_data_title),
+                    style = MaterialTheme.typography.labelLarge
+                )
+                ToggleRow(
+                    label = stringResource(R.string.low_data_mode_label),
+                    subtitle = stringResource(R.string.low_data_mode_subtitle),
+                    checked = lowDataMode,
+                    onToggle = onToggleLowDataMode,
+                    testTag = "system_low_data_toggle"
+                )
+                Text(
+                    text = stringResource(R.string.video_cache_limit_label, videoCacheLimitMb),
+                    fontFamily = MonoFontFamily,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = CrimsonDeep
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    HomePreferencesStore.ALLOWED_CACHE_LIMITS_MB.forEach { mb ->
+                        CrimsonActionButton(
+                            label = if (mb >= 1024) "1 GB" else "${mb}M",
+                            filled = videoCacheLimitMb == mb,
+                            onClick = { onSelectVideoCacheLimitMb(mb) },
+                            modifier = Modifier.weight(1f),
+                            testTag = "cache_limit_${mb}"
+                        )
+                    }
+                }
+                Text(
+                    text = "VIDEO CACHE: ${formatBytes(videoCacheUsageBytes)} · THUMBS: ${formatBytes(thumbnailCacheUsageBytes)}",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    color = CrimsonDeep,
+                    modifier = Modifier.testTag("cache_usage_readout")
+                )
+                CrimsonActionButton(
+                    label = stringResource(R.string.action_clear_cache),
+                    icon = Icons.Default.DeleteSweep,
+                    filled = false,
+                    onClick = onClearCaches,
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "system_clear_cache_button"
+                )
             }
         }
 

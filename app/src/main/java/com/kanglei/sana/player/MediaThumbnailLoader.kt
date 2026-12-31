@@ -5,10 +5,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.util.Log
+import android.util.LruCache
 import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -19,35 +22,60 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 /**
+ * Pure retry policy preventing thumbnail extraction storms on weak networks or broken objects.
+ */
+object ThumbnailRetryPolicy {
+    const val MAX_FAILURES = 2
+    const val BASE_COOLDOWN_MS = 60_000L
+    const val MAX_COOLDOWN_MS = 10 * 60_000L
+
+    fun shouldSkip(failureCount: Int, lastFailureMs: Long, nowMs: Long): Boolean {
+        if (failureCount <= 0) return false
+        if (failureCount >= MAX_FAILURES) {
+            return (nowMs - lastFailureMs) < MAX_COOLDOWN_MS
+        }
+        val cooldown = (BASE_COOLDOWN_MS * (1L shl (failureCount - 1))).coerceAtMost(MAX_COOLDOWN_MS)
+        return (nowMs - lastFailureMs) < cooldown
+    }
+}
+
+/**
  * Memory- and network-disciplined thumbnail generator & cache for both images and videos.
  *
- * - Uses a shared Coil ImageLoader backed strictly by the clean mediaOkHttpClient (NO Bearer tokens).
+ * - Uses an isolated Coil ImageLoader backed strictly by the thumbnail OkHttpClient (NO Bearer tokens).
  * - Video frame thumbnails use MediaMetadataRetriever with a signed URL to fetch only header/keyframe
- *   ranges (never downloads entire video files) and caches scaled JPEGs keyed by SHA-256(videoId).
- * - Bounds concurrent extractions with a Semaphore(3) so large catalogues stay smooth.
+ *   ranges and cache scaled JPEGs keyed by SHA-256(videoId) in a 24 MB LRU-evicted directory
+ *   separate from the video segment cache and the 48 MB Coil image cache.
+ * - Bounds concurrent extractions with Semaphore(2) and checks coroutine cancellation before
+ *   acquiring a permit and before opening the retriever.
+ * - Uses a byte-bounded LruCache (12 MB) for decoded thumbnail bitmaps instead of an unbounded map.
  */
 class MediaThumbnailLoader(
     private val context: Context,
-    mediaOkHttpClient: OkHttpClient
+    thumbnailOkHttpClient: OkHttpClient
 ) {
-    private val thumbDir: File = File(context.cacheDir, "kangleisana_video_thumbs").apply {
+    private val thumbDir: File = File(context.cacheDir, VIDEO_THUMBS_DIR).apply {
         if (!exists()) mkdirs()
     }
-    private val extractionSemaphore = Semaphore(permits = 3)
-    private val failedAttempts = ConcurrentHashMap<String, Long>()
-    private val memoryBitmaps = ConcurrentHashMap<String, Bitmap>()
+    private val imageCacheDir: File = File(context.cacheDir, IMAGE_CACHE_DIR)
+    private val extractionSemaphore = Semaphore(permits = 2)
+    private val failureState = ConcurrentHashMap<String, Pair<Int, Long>>()
+
+    private val memoryBitmaps = object : LruCache<String, Bitmap>(MAX_MEMORY_BITMAP_CACHE_BYTES) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount.coerceAtLeast(1)
+    }
 
     val imageLoader: ImageLoader = ImageLoader.Builder(context)
-        .okHttpClient(mediaOkHttpClient)
+        .okHttpClient(thumbnailOkHttpClient)
         .memoryCache {
             MemoryCache.Builder(context)
-                .maxSizePercent(0.18)
+                .maxSizePercent(0.14)
                 .build()
         }
         .diskCache {
             DiskCache.Builder()
-                .directory(File(context.cacheDir, "kangleisana_image_cache"))
-                .maxSizeBytes(64L * 1024L * 1024L)
+                .directory(imageCacheDir)
+                .maxSizeBytes(MAX_IMAGE_DISK_CACHE_BYTES)
                 .build()
         }
         .crossfade(false)
@@ -64,52 +92,76 @@ class MediaThumbnailLoader(
 
     fun getCachedVideoFrameFile(videoId: String): File? {
         val file = cacheFileFor(videoId)
-        return file.takeIf { it.exists() && it.length() > 0L }
+        if (file.exists() && file.length() > 0L) {
+            runCatching { file.setLastModified(System.currentTimeMillis()) }
+            return file
+        }
+        return null
     }
 
     suspend fun loadOrExtractVideoFrame(
         videoId: String,
         signedUrl: String,
-        targetWidthPx: Int = 360
+        lowDataMode: Boolean = false,
+        targetWidthPx: Int = if (lowDataMode) LOW_DATA_WIDTH_PX else STANDARD_WIDTH_PX
     ): File? = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
         if (signedUrl.isBlank() || signedUrl.startsWith("ksvault://")) return@withContext null
 
         val cached = cacheFileFor(videoId)
-        if (cached.exists() && cached.length() > 0L) return@withContext cached
+        if (cached.exists() && cached.length() > 0L) {
+            runCatching { cached.setLastModified(System.currentTimeMillis()) }
+            return@withContext cached
+        }
 
-        val lastFail = failedAttempts[videoId]
-        if (lastFail != null && System.currentTimeMillis() - lastFail < 5 * 60_000L) {
+        val fail = failureState[videoId]
+        if (fail != null && ThumbnailRetryPolicy.shouldSkip(fail.first, fail.second, System.currentTimeMillis())) {
             return@withContext null
         }
 
         extractionSemaphore.withPermit {
-            if (cached.exists() && cached.length() > 0L) return@withPermit cached
+            currentCoroutineContext().ensureActive()
+            if (cached.exists() && cached.length() > 0L) {
+                runCatching { cached.setLastModified(System.currentTimeMillis()) }
+                return@withPermit cached
+            }
+            val effectiveWidth = if (lowDataMode) {
+                targetWidthPx.coerceAtMost(LOW_DATA_WIDTH_PX)
+            } else {
+                targetWidthPx.coerceAtMost(STANDARD_WIDTH_PX)
+            }
+            val jpegQuality = if (lowDataMode) LOW_DATA_JPEG_QUALITY else STANDARD_JPEG_QUALITY
             val retriever = MediaMetadataRetriever()
             try {
+                currentCoroutineContext().ensureActive()
                 retriever.setDataSource(signedUrl, emptyMap())
+                currentCoroutineContext().ensureActive()
                 val raw = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                     ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                     ?: run {
-                        failedAttempts[videoId] = System.currentTimeMillis()
+                        recordFailure(videoId)
                         return@withPermit null
                     }
-                val scaled = scaleDown(raw, targetWidthPx)
+                val scaled = scaleDown(raw, effectiveWidth)
                 if (scaled !== raw) raw.recycle()
                 val tmp = File(thumbDir, "${cached.name}.tmp")
                 FileOutputStream(tmp).use { out ->
-                    scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                    scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
                 }
                 scaled.recycle()
                 if (tmp.exists() && tmp.length() > 0L) {
                     if (cached.exists()) cached.delete()
                     tmp.renameTo(cached)
-                    failedAttempts.remove(videoId)
+                    failureState.remove(videoId)
+                    evictVideoThumbsIfNeeded()
                     return@withPermit cached
                 }
                 tmp.delete()
                 null
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
             } catch (t: Throwable) {
-                failedAttempts[videoId] = System.currentTimeMillis()
+                recordFailure(videoId)
                 Log.w(
                     TAG,
                     "Video thumb extraction skipped videoId=$videoId err=${t.javaClass.simpleName} url=${PlaybackDiagnostics.sanitizeUrl(signedUrl)}"
@@ -122,13 +174,56 @@ class MediaThumbnailLoader(
     }
 
     suspend fun decodeLocalThumbBitmap(file: File): Bitmap? = withContext(Dispatchers.IO) {
-        memoryBitmaps[file.absolutePath]?.takeIf { !it.isRecycled }?.let { return@withContext it }
+        currentCoroutineContext().ensureActive()
+        val key = file.absolutePath
+        memoryBitmaps.get(key)?.takeIf { !it.isRecycled }?.let { return@withContext it }
         val bmp = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
         if (bmp != null) {
-            if (memoryBitmaps.size > 80) memoryBitmaps.clear()
-            memoryBitmaps[file.absolutePath] = bmp
+            memoryBitmaps.put(key, bmp)
         }
         bmp
+    }
+
+    fun getCacheUsageBytes(): Long {
+        val videoThumbBytes = directorySizeBytes(thumbDir)
+        val coilDiskBytes = runCatching { imageLoader.diskCache?.size ?: directorySizeBytes(imageCacheDir) }
+            .getOrDefault(directorySizeBytes(imageCacheDir))
+        return videoThumbBytes + coilDiskBytes
+    }
+
+    suspend fun clearCache() = withContext(Dispatchers.IO) {
+        runCatching { memoryBitmaps.evictAll() }
+        runCatching { imageLoader.memoryCache?.clear() }
+        runCatching { imageLoader.diskCache?.clear() }
+        runCatching {
+            thumbDir.listFiles()?.forEach { it.delete() }
+        }
+        failureState.clear()
+    }
+
+    private fun recordFailure(videoId: String) {
+        val prev = failureState[videoId]?.first ?: 0
+        failureState[videoId] = (prev + 1) to System.currentTimeMillis()
+    }
+
+    private fun evictVideoThumbsIfNeeded() {
+        val files = thumbDir.listFiles()?.filter { it.isFile && it.name.endsWith(".jpg") } ?: return
+        var totalBytes = files.sumOf { it.length() }
+        if (totalBytes <= MAX_VIDEO_THUMB_DISK_CACHE_BYTES) return
+        val sortedOldestFirst = files.sortedBy { it.lastModified() }
+        for (file in sortedOldestFirst) {
+            if (totalBytes <= (MAX_VIDEO_THUMB_DISK_CACHE_BYTES * 0.8).toLong()) break
+            val len = file.length()
+            if (file.delete()) {
+                totalBytes -= len
+                memoryBitmaps.remove(file.absolutePath)
+            }
+        }
+    }
+
+    private fun directorySizeBytes(dir: File): Long {
+        if (!dir.exists()) return 0L
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
     private fun scaleDown(bitmap: Bitmap, maxWidth: Int): Bitmap {
@@ -140,5 +235,14 @@ class MediaThumbnailLoader(
 
     companion object {
         private const val TAG = "KangleiSanaThumb"
+        private const val VIDEO_THUMBS_DIR = "kangleisana_video_thumbs"
+        private const val IMAGE_CACHE_DIR = "kangleisana_image_cache"
+        private const val MAX_MEMORY_BITMAP_CACHE_BYTES = 12 * 1024 * 1024
+        private const val MAX_VIDEO_THUMB_DISK_CACHE_BYTES = 24L * 1024L * 1024L
+        private const val MAX_IMAGE_DISK_CACHE_BYTES = 48L * 1024L * 1024L
+        const val STANDARD_WIDTH_PX = 320
+        const val LOW_DATA_WIDTH_PX = 220
+        private const val STANDARD_JPEG_QUALITY = 78
+        private const val LOW_DATA_JPEG_QUALITY = 65
     }
 }

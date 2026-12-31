@@ -38,6 +38,7 @@ interface TestSession {
   revoked: boolean;
   expires_at: Date;
   created_at: Date;
+  app_version?: string | null;
 }
 
 interface TestVideo {
@@ -106,6 +107,40 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     rewarded_ads_enabled: boolean;
     require_reward_for_offline_save: boolean;
   };
+  let versionPolicy: {
+    id: number;
+    enabled: boolean;
+    latest_version: string;
+    min_supported_version: string;
+    update_message: string;
+    download_url: string | null;
+    updated_at: Date;
+    updated_by_user_id: string | null;
+    updated_by_username: string | null;
+  };
+  let blockedVersions: Array<{
+    version: string;
+    reason: string | null;
+    blocked_at: Date;
+    blocked_by_user_id: string | null;
+    blocked_by_username: string | null;
+  }>;
+  let streamingAnalytics: Array<{
+    id: string;
+    event_type: string;
+    video_id: string | null;
+    startup_ms: number | null;
+    ttff_ms: number | null;
+    buffer_duration_ms: number | null;
+    buffer_count: number | null;
+    http_status: number | null;
+    error_category: string | null;
+    refresh_attempts: number | null;
+    recovery_success: boolean | null;
+    low_data_mode: boolean;
+    app_version: string | null;
+    created_at: Date;
+  }>;
   let signedUrlCalls: Array<{ project: string; bucket: string; key: string; ttl: number }>;
   let listCalls: Array<{ project: string; prefix?: string }>;
 
@@ -202,6 +237,19 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       rewarded_ads_enabled: true,
       require_reward_for_offline_save: false,
     };
+    versionPolicy = {
+      id: 1,
+      enabled: false,
+      latest_version: "1.0.0",
+      min_supported_version: "1.0.0",
+      update_message: "A new version of KangleiSana is required to continue. Please update to the latest version.",
+      download_url: null,
+      updated_at: new Date(),
+      updated_by_user_id: null,
+      updated_by_username: null,
+    };
+    blockedVersions = [];
+    streamingAnalytics = [];
     signedUrlCalls = [];
     listCalls = [];
   }
@@ -689,6 +737,170 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     }
     if (q.includes("FROM ks_access_tickets WHERE device_id_hash = $1")) {
       return { rows: accessTickets.filter((t) => t.device_id_hash === params[0]) as never[] };
+    }
+    if (q.startsWith("UPDATE ks_sessions SET app_version = $1 WHERE id = $2")) {
+      const [ver, sid] = params as [string, string];
+      const s = sessions.find((x) => x.id === sid);
+      if (s && (!s.app_version || s.app_version !== ver)) {
+        s.app_version = ver;
+      }
+      return { rows: [] };
+    }
+    if (q.startsWith("SELECT * FROM ks_version_policy WHERE id = 1")) {
+      return { rows: [versionPolicy] as never[] };
+    }
+    if (q.startsWith("INSERT INTO ks_version_policy")) {
+      const [enabled, latest, minVer, msg, dlUrl, uid, uname] = params as [
+        boolean,
+        string,
+        string,
+        string,
+        string | null,
+        string,
+        string,
+      ];
+      versionPolicy = {
+        id: 1,
+        enabled,
+        latest_version: latest,
+        min_supported_version: minVer,
+        update_message: msg,
+        download_url: dlUrl,
+        updated_at: new Date(),
+        updated_by_user_id: uid,
+        updated_by_username: uname,
+      };
+      return { rows: [] };
+    }
+    if (q.startsWith("SELECT version, reason, blocked_at, blocked_by_user_id, blocked_by_username FROM ks_blocked_versions")) {
+      return { rows: [...blockedVersions].sort((a, b) => a.version.localeCompare(b.version)) as never[] };
+    }
+    if (q.startsWith("INSERT INTO ks_blocked_versions")) {
+      const [version, reason, uid, uname] = params as [string, string | null, string, string];
+      const existing = blockedVersions.find((b) => b.version === version);
+      if (existing) {
+        existing.reason = reason;
+        existing.blocked_at = new Date();
+        existing.blocked_by_user_id = uid;
+        existing.blocked_by_username = uname;
+      } else {
+        blockedVersions.push({
+          version,
+          reason,
+          blocked_at: new Date(),
+          blocked_by_user_id: uid,
+          blocked_by_username: uname,
+        });
+      }
+      return { rows: [] };
+    }
+    if (q.startsWith("DELETE FROM ks_blocked_versions WHERE version = $1")) {
+      blockedVersions = blockedVersions.filter((b) => b.version !== params[0]);
+      return { rows: [] };
+    }
+    if (q.includes("FROM ks_sessions s WHERE s.revoked = FALSE AND s.expires_at > NOW() GROUP BY")) {
+      const now = Date.now();
+      const map = new Map<string, { users: Set<string>; sessions: number }>();
+      for (const s of sessions) {
+        if (s.revoked || s.expires_at.getTime() <= now) continue;
+        const ver = s.app_version && s.app_version.trim() ? s.app_version.trim() : "unknown";
+        const entry = map.get(ver) ?? { users: new Set<string>(), sessions: 0 };
+        entry.users.add(s.user_id);
+        entry.sessions += 1;
+        map.set(ver, entry);
+      }
+      const rows = Array.from(map.entries()).map(([version, v]) => ({
+        version,
+        active_users: String(v.users.size),
+        active_sessions: String(v.sessions),
+      }));
+      return { rows: rows as never[] };
+    }
+    if (q.startsWith("INSERT INTO ks_streaming_analytics")) {
+      const [
+        id,
+        event_type,
+        video_id,
+        startup_ms,
+        ttff_ms,
+        buffer_duration_ms,
+        buffer_count,
+        http_status,
+        error_category,
+        refresh_attempts,
+        recovery_success,
+        low_data_mode,
+        app_version,
+      ] = params as [
+        string,
+        string,
+        string | null,
+        number | null,
+        number | null,
+        number | null,
+        number | null,
+        number | null,
+        string | null,
+        number | null,
+        boolean | null,
+        boolean,
+        string | null,
+      ];
+      streamingAnalytics.push({
+        id,
+        event_type,
+        video_id,
+        startup_ms,
+        ttff_ms,
+        buffer_duration_ms,
+        buffer_count,
+        http_status,
+        error_category,
+        refresh_attempts,
+        recovery_success,
+        low_data_mode,
+        app_version,
+        created_at: new Date(),
+      });
+      return { rows: [] };
+    }
+    if (q.includes("FROM ks_streaming_analytics") && q.includes("avg_startup_ms")) {
+      const startups = streamingAnalytics.map((e) => e.startup_ms).filter((n): n is number => n !== null);
+      const ttffs = streamingAnalytics.map((e) => e.ttff_ms).filter((n): n is number => n !== null);
+      const totalBufDur = streamingAnalytics.reduce((acc, e) => acc + (e.buffer_duration_ms ?? 0), 0);
+      return {
+        rows: [
+          {
+            total_events: String(streamingAnalytics.length),
+            startup_count: String(streamingAnalytics.filter((e) => e.event_type === "STARTUP").length),
+            avg_startup_ms: startups.length ? String(Math.round(startups.reduce((a, b) => a + b, 0) / startups.length)) : null,
+            avg_ttff_ms: ttffs.length ? String(Math.round(ttffs.reduce((a, b) => a + b, 0) / ttffs.length)) : null,
+            total_buffer_events: String(streamingAnalytics.filter((e) => e.event_type === "BUFFERING").length),
+            total_buffer_duration_ms: String(totalBufDur),
+            error_count: String(streamingAnalytics.filter((e) => e.event_type === "ERROR").length),
+            url_refresh_count: String(streamingAnalytics.filter((e) => e.event_type === "URL_REFRESH").length),
+            recovery_attempts: String(streamingAnalytics.filter((e) => e.event_type === "RECOVERY").length),
+            recovery_successes: String(streamingAnalytics.filter((e) => e.event_type === "RECOVERY" && e.recovery_success === true).length),
+          },
+        ] as never[],
+      };
+    }
+    if (q.includes("FROM ks_streaming_analytics") && q.includes("GROUP BY error_category")) {
+      const map = new Map<string, { error_category: string | null; http_status: number | null; cnt: number }>();
+      for (const e of streamingAnalytics) {
+        if (e.event_type !== "ERROR") continue;
+        const key = `${e.error_category ?? ""}|${e.http_status ?? ""}`;
+        const cur = map.get(key) ?? { error_category: e.error_category, http_status: e.http_status, cnt: 0 };
+        cur.cnt += 1;
+        map.set(key, cur);
+      }
+      return {
+        rows: Array.from(map.values()).map((r) => ({
+          error_category: r.error_category,
+          http_status: r.http_status,
+          cnt: String(r.cnt),
+        })) as never[],
+      };
     }
     throw new Error(`Unhandled test SQL: ${q}`);
   };
@@ -2748,6 +2960,232 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     assert.match(parsed05.searchParams.get("X-Amz-Credential") ?? "", /ap-southeast-1\/s3\/aws4_request$/);
     void seenScopes;
     void seenUrls;
+  });
+
+  it("enforces remote version control server-side with verified admin bypass, live mid-session blocking, manual block/unblock, and validation", async () => {
+    resetState(true);
+    const userAuth = await loginAs("viewer", secretUserPassword);
+    const adminAuth = await loginAs("admin", secretAdminPassword);
+
+    // 1. Enforcement disabled by default -> old version allowed
+    const checkOff = await api("/v1/version/check?version=1.0.0");
+    assert.equal(checkOff.status, 200);
+    const checkOffJson = (await checkOff.json()) as { allowed: boolean; status: string; reason: string };
+    assert.equal(checkOffJson.allowed, true);
+    assert.equal(checkOffJson.reason, "POLICY_DISABLED");
+
+    // 2. Non-admin cannot view or mutate admin version policy
+    const userGetPolicy = await api("/v1/admin/version-policy", {
+      headers: { Authorization: `Bearer ${userAuth.accessToken}` },
+    });
+    assert.equal(userGetPolicy.status, 403);
+    const userPutPolicy = await api("/v1/admin/version-policy", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${userAuth.accessToken}` },
+      body: JSON.stringify({
+        enabled: true,
+        latestVersion: "1.3.0",
+        minSupportedVersion: "1.1.0",
+        updateMessage: "Fake update",
+      }),
+    });
+    assert.equal(userPutPolicy.status, 403);
+
+    // 3. Admin validation rejects invalid versions, min > latest, and non-https download URL
+    const badVer = await api("/v1/admin/version-policy", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${adminAuth.accessToken}` },
+      body: JSON.stringify({
+        enabled: true,
+        latestVersion: "1.0.0",
+        minSupportedVersion: "2.0.0",
+        updateMessage: "Bad range",
+      }),
+    });
+    assert.equal(badVer.status, 400);
+
+    const badUrl = await api("/v1/admin/version-policy", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${adminAuth.accessToken}` },
+      body: JSON.stringify({
+        enabled: true,
+        latestVersion: "1.3.0",
+        minSupportedVersion: "1.1.0",
+        updateMessage: "Update now",
+        downloadUrl: "http://insecure.example/app.apk",
+      }),
+    });
+    assert.equal(badUrl.status, 400);
+
+    // 4. Admin enables policy: latest 1.3.0, min 1.1.0, custom message + safe HTTPS URL
+    const updateRes = await api("/v1/admin/version-policy", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${adminAuth.accessToken}` },
+      body: JSON.stringify({
+        enabled: true,
+        latestVersion: "1.3.0",
+        minSupportedVersion: "1.1.0",
+        updateMessage: "Please update to KangleiSana 1.3.0",
+        downloadUrl: "https://releases.kangleisana.example/kangleisana-1.3.0.apk",
+      }),
+    });
+    assert.equal(updateRes.status, 200);
+
+    // 5. Normal user on 1.0.0 blocked mid-session (HTTP 426 APP_VERSION_BLOCKED) even with spoofed isAdmin header/query
+    const blockedMidSession = await api("/v1/catalog/videos?isAdmin=true", {
+      headers: {
+        Authorization: `Bearer ${userAuth.accessToken}`,
+        "X-App-Version": "1.0.0",
+      },
+    });
+    assert.equal(blockedMidSession.status, 426);
+    const blockedJson = (await blockedMidSession.json()) as {
+      code: string;
+      reason: string;
+      latestVersion: string;
+      minSupportedVersion: string;
+      updateMessage: string;
+      downloadUrl: string;
+    };
+    assert.equal(blockedJson.code, "APP_VERSION_BLOCKED");
+    assert.equal(blockedJson.reason, "BELOW_MINIMUM");
+    assert.equal(blockedJson.latestVersion, "1.3.0");
+    assert.equal(blockedJson.updateMessage, "Please update to KangleiSana 1.3.0");
+    assert.equal(blockedJson.downloadUrl, "https://releases.kangleisana.example/kangleisana-1.3.0.apk");
+
+    // 6. Normal user on 1.1.0 & 1.2.0 & 1.3.0 allowed
+    const allowed110 = await api("/v1/catalog/videos", {
+      headers: {
+        Authorization: `Bearer ${userAuth.accessToken}`,
+        "X-App-Version": "1.1.0",
+      },
+    });
+    assert.equal(allowed110.status, 200);
+
+    // 7. Admin on blocked version 1.0.0 STILL BYPASSES (verified DB role === ADMIN)
+    const adminBypassCheck = await api("/v1/version/check", {
+      headers: {
+        Authorization: `Bearer ${adminAuth.accessToken}`,
+        "X-App-Version": "1.0.0",
+      },
+    });
+    assert.equal(adminBypassCheck.status, 200);
+    const adminBypassJson = (await adminBypassCheck.json()) as { allowed: boolean; status: string; reason: string };
+    assert.equal(adminBypassJson.allowed, true);
+    assert.equal(adminBypassJson.status, "ADMIN_BYPASS");
+
+    const adminCatalogOnOld = await api("/v1/catalog/videos", {
+      headers: {
+        Authorization: `Bearer ${adminAuth.accessToken}`,
+        "X-App-Version": "1.0.0",
+      },
+    });
+    assert.equal(adminCatalogOnOld.status, 200);
+
+    // 8. Admin manually blocks individual version 1.2 (also blocks 1.2.0 via canonical comparison)
+    const block12 = await api("/v1/admin/version-policy/blocked", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminAuth.accessToken}` },
+      body: JSON.stringify({ version: "1.2", reason: "Critical playback bug" }),
+    });
+    assert.equal(block12.status, 201);
+
+    const user120 = await api("/v1/catalog/videos", {
+      headers: {
+        Authorization: `Bearer ${userAuth.accessToken}`,
+        "X-App-Version": "1.2.0",
+      },
+    });
+    assert.equal(user120.status, 426);
+    const user120Json = (await user120.json()) as { reason: string };
+    assert.equal(user120Json.reason, "VERSION_BLOCKED");
+
+    // 9. Admin unblocks 1.2 -> 1.2.0 is immediately allowed again
+    const unblock12 = await api("/v1/admin/version-policy/blocked/1.2", {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${adminAuth.accessToken}` },
+    });
+    assert.equal(unblock12.status, 200);
+
+    const user120After = await api("/v1/catalog/videos", {
+      headers: {
+        Authorization: `Bearer ${userAuth.accessToken}`,
+        "X-App-Version": "1.2.0",
+      },
+    });
+    assert.equal(user120After.status, 200);
+
+    // 10. Version distribution counts reflect tracked session versions
+    const policyOverview = await api("/v1/admin/version-policy", {
+      headers: { Authorization: `Bearer ${adminAuth.accessToken}` },
+    });
+    assert.equal(policyOverview.status, 200);
+    const overviewJson = (await policyOverview.json()) as {
+      versionDistribution: Array<{ version: string; activeUsers: number; activeSessions: number }>;
+    };
+    assert.ok(overviewJson.versionDistribution.length >= 2);
+  });
+
+  it("ingests non-PII streaming analytics and restricts aggregated metrics to admin", async () => {
+    resetState(true);
+    const userAuth = await loginAs("viewer", secretUserPassword);
+    const adminAuth = await loginAs("admin", secretAdminPassword);
+
+    const postRes = await api("/v1/analytics/streaming", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${userAuth.accessToken}`,
+        "X-App-Version": "1.0.0",
+      },
+      body: JSON.stringify({
+        events: [
+          { eventType: "STARTUP", videoId: "vid-01", startupMs: 420, ttffMs: 650, lowDataMode: false },
+          { eventType: "BUFFERING", videoId: "vid-01", bufferDurationMs: 1200, bufferCount: 1, lowDataMode: true },
+          { eventType: "ERROR", videoId: "vid-01", httpStatus: 403, errorCategory: "HTTP_403_EXPIRED" },
+          { eventType: "URL_REFRESH", videoId: "vid-01", refreshAttempts: 1 },
+          { eventType: "RECOVERY", videoId: "vid-01", refreshAttempts: 1, recoverySuccess: true },
+        ],
+      }),
+    });
+    assert.equal(postRes.status, 202);
+    const postJson = (await postRes.json()) as { ok: boolean; accepted: number };
+    assert.equal(postJson.accepted, 5);
+
+    // Non-admin cannot read aggregate analytics
+    const userRead = await api("/v1/admin/analytics/streaming", {
+      headers: { Authorization: `Bearer ${userAuth.accessToken}` },
+    });
+    assert.equal(userRead.status, 403);
+
+    // Admin receives aggregated metrics
+    const adminRead = await api("/v1/admin/analytics/streaming", {
+      headers: { Authorization: `Bearer ${adminAuth.accessToken}` },
+    });
+    assert.equal(adminRead.status, 200);
+    const summary = (await adminRead.json()) as {
+      totalEvents: number;
+      startupCount: number;
+      avgStartupMs: number;
+      avgTtffMs: number;
+      totalBufferEvents: number;
+      totalBufferDurationMs: number;
+      errorCount: number;
+      urlRefreshCount: number;
+      recoveryAttempts: number;
+      recoverySuccesses: number;
+      topErrors: Array<{ errorCategory: string; httpStatus: number | null; count: number }>;
+    };
+    assert.equal(summary.totalEvents, 5);
+    assert.equal(summary.startupCount, 1);
+    assert.equal(summary.avgStartupMs, 420);
+    assert.equal(summary.avgTtffMs, 650);
+    assert.equal(summary.totalBufferEvents, 1);
+    assert.equal(summary.totalBufferDurationMs, 1200);
+    assert.equal(summary.errorCount, 1);
+    assert.equal(summary.urlRefreshCount, 1);
+    assert.equal(summary.recoveryAttempts, 1);
+    assert.equal(summary.recoverySuccesses, 1);
+    assert.equal(summary.topErrors[0]?.errorCategory, "HTTP_403_EXPIRED");
   });
 });
 

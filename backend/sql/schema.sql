@@ -150,3 +150,54 @@ CREATE TABLE IF NOT EXISTS ks_free_access_profiles (
 
 CREATE INDEX IF NOT EXISTS idx_ks_free_access_device ON ks_free_access_profiles(device_id_hash);
 
+-- ---------------------------------------------------------------------------
+-- Additive tables for Remote Version Control & Non-PII Streaming Analytics
+-- ---------------------------------------------------------------------------
+ALTER TABLE ks_sessions ADD COLUMN IF NOT EXISTS app_version TEXT;
+
+CREATE TABLE IF NOT EXISTS ks_version_policy (
+    id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    latest_version TEXT NOT NULL DEFAULT '1.0.0',
+    min_supported_version TEXT NOT NULL DEFAULT '1.0.0',
+    update_message TEXT NOT NULL DEFAULT 'A new version of KangleiSana is required to continue. Please update to the latest version.',
+    download_url TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_by_user_id UUID REFERENCES ks_users(id) ON DELETE SET NULL,
+    updated_by_username TEXT
+);
+
+INSERT INTO ks_version_policy (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS ks_blocked_versions (
+    version TEXT PRIMARY KEY,
+    reason TEXT,
+    blocked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    blocked_by_user_id UUID REFERENCES ks_users(id) ON DELETE SET NULL,
+    blocked_by_username TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ks_streaming_analytics (
+    id UUID PRIMARY KEY,
+    event_type TEXT NOT NULL CHECK (
+        event_type IN ('STARTUP', 'BUFFERING', 'ERROR', 'URL_REFRESH', 'RECOVERY')
+    ),
+    video_id TEXT,
+    startup_ms INT,
+    ttff_ms INT,
+    buffer_duration_ms INT,
+    buffer_count INT,
+    http_status INT,
+    error_category TEXT,
+    refresh_attempts INT,
+    recovery_success BOOLEAN,
+    low_data_mode BOOLEAN NOT NULL DEFAULT FALSE,
+    app_version TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ks_sessions_app_version ON ks_sessions(app_version);
+CREATE INDEX IF NOT EXISTS idx_ks_streaming_analytics_created ON ks_streaming_analytics(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ks_streaming_analytics_event ON ks_streaming_analytics(event_type, created_at DESC);
+
+

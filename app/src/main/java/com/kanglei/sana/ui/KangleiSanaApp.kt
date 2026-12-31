@@ -51,6 +51,7 @@ import com.kanglei.sana.ui.screens.OverlayPlayerScreen
 import com.kanglei.sana.ui.screens.SavedScreen
 import com.kanglei.sana.ui.screens.SystemScreen
 import com.kanglei.sana.ui.screens.TicketsScreen
+import com.kanglei.sana.ui.screens.UpdateRequiredScreen
 import com.kanglei.sana.ui.theme.CrimsonDeep
 import com.kanglei.sana.ui.theme.KangleiSanaTheme
 import com.kanglei.sana.ui.theme.MonoFontFamily
@@ -91,6 +92,16 @@ fun KangleiSanaApp(
         }
 
         val session = state.session
+        val versionBlock = state.versionBlock
+        if (versionBlock != null && session?.isAdmin != true) {
+            UpdateRequiredScreen(
+                blockInfo = versionBlock,
+                checking = state.versionCheckLoading,
+                onRetry = { viewModel.checkAppVersion(manual = true) }
+            )
+            return@KangleiSanaTheme
+        }
+
         if (session == null) {
             AuthScreen(
                 loading = state.authLoading,
@@ -119,6 +130,8 @@ fun KangleiSanaApp(
                 mediaOkHttpClient = container.mediaOkHttpClient,
                 cryptoManager = container.cryptoManager,
                 descriptorProvider = { id -> viewModel.repository.getEncryptedDescriptorBlocking(id) },
+                lowDataMode = state.lowDataMode,
+                videoCacheManager = container.videoCacheManager,
                 onPlaybackSnapshot = viewModel::updateLivePlaybackSnapshot,
                 onClose = viewModel::closeOverlayPlayer
             )
@@ -156,6 +169,10 @@ fun KangleiSanaApp(
                 cryptoManager = container.cryptoManager,
                 descriptorProvider = { id -> viewModel.repository.getEncryptedDescriptorBlocking(id) },
                 resolveStreamTicket = viewModel::resolveStreamTicket,
+                lowDataMode = state.lowDataMode,
+                videoCacheManager = container.videoCacheManager,
+                networkMonitor = container.networkMonitor,
+                analyticsReporter = container.analyticsReporter,
                 restoreTarget = state.pendingFeedRestore,
                 onRestoreConsumed = viewModel::consumePendingFeedRestore,
                 onPlaybackSnapshot = viewModel::updateLivePlaybackSnapshot,
@@ -233,6 +250,7 @@ fun KangleiSanaApp(
                             viewModel.navigateTo(AppRoute.REGISTER)
                         },
                         onOpenTickets = { viewModel.navigateTo(AppRoute.TICKETS) },
+                        lowDataMode = state.lowDataMode,
                         onSaveVideo = viewModel::saveVideoExplicitly,
                         onDismissBanner = viewModel::dismissBanner
                     )
@@ -281,11 +299,19 @@ fun KangleiSanaApp(
                         users = state.adminUsers,
                         catalog = catalog,
                         loading = state.adminLoading,
+                        versionPolicy = state.adminVersionPolicy,
+                        streamingAnalytics = state.adminStreamingAnalytics,
+                        versionActionStatus = state.versionActionStatus,
+                        versionActionError = state.versionActionError,
                         onRefresh = viewModel::refreshAdminData,
                         onUpdateControls = viewModel::updateControls,
                         onToggleVideoVisibility = viewModel::toggleVideoVisibility,
                         onToggleUserStatus = viewModel::toggleUserStatus,
-                        onRevokeSession = viewModel::revokeUserSession
+                        onRevokeSession = viewModel::revokeUserSession,
+                        onSaveVersionPolicy = viewModel::saveAdminVersionPolicy,
+                        onBlockVersion = viewModel::blockAppVersion,
+                        onUnblockVersion = viewModel::unblockAppVersion,
+                        onClearVersionFeedback = viewModel::clearVersionActionFeedback
                     )
                     AppRoute.SYSTEM -> SystemScreen(
                         session = session,
@@ -298,6 +324,14 @@ fun KangleiSanaApp(
                         newlyIssuedSecretKey = state.newlyIssuedSecretKey,
                         onDismissSecretKey = viewModel::dismissNewlyIssuedSecretKey,
                         onRetryBanner = { container.unityAdsManager.requestBannerRetry(manual = true) },
+                        lowDataMode = state.lowDataMode,
+                        videoCacheLimitMb = state.videoCacheLimitMb,
+                        videoCacheUsageBytes = state.videoCacheUsageBytes,
+                        thumbnailCacheUsageBytes = state.thumbnailCacheUsageBytes,
+                        onToggleLowDataMode = viewModel::setLowDataMode,
+                        onSelectVideoCacheLimitMb = viewModel::setVideoCacheLimitMb,
+                        onRefreshCacheUsage = viewModel::refreshCacheUsage,
+                        onClearCaches = viewModel::clearMediaCaches,
                         onSignOut = viewModel::signOut
                     )
                     AppRoute.FEED, AppRoute.IMAGE_VIEWER -> Unit

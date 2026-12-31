@@ -83,4 +83,21 @@
     <string name="cd_speed_selector">Playback speed selector</string>
     <string name="cd_image_preview">Image preview</string>
     <string name="cd_video_thumbnail">Video thumbnail preview</string>
+    <string name="cd_lock_controls">Lock player controls</string>
+    <string name="cd_unlock_controls">Unlock player controls</string>
+    <string name="player_unlock_controls">UNLOCK</string>
+    <string name="player_reconnecting">RECONNECTING…</string>
+    <string name="playback_data_title">PLAYBACK &amp; DATA</string>
+    <string name="low_data_mode_label">LOW DATA MODE</string>
+    <string name="low_data_mode_subtitle">Disables auto-preloading, lowers thumbnail quality, and trims buffers</string>
+    <string name="video_cache_limit_label">VIDEO CACHE LIMIT: %1$d MB</string>
+    <string name="action_clear_cache">CLEAR VIDEO &amp; THUMB CACHE</string>
+    <string name="update_required_title">UPDATE REQUIRED</string>
+    <string name="update_required_version_label">VERSION STATUS</string>
+    <string name="update_required_download_btn">DOWNLOAD UPDATE</string>
+    <string name="update_required_retry_btn">CHECK AGAIN</string>
+    <string name="update_required_checking">CHECKING…</string>
+    <string name="admin_version_control_title">VERSION CONTROL</string>
+    <string name="admin_save_version_policy">SAVE VERSION POLICY</string>
+    <string name="admin_streaming_analytics_title">STREAMING ANALYTICS (%1$dH)</string>
 </resources>

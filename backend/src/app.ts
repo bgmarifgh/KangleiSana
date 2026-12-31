@@ -1,7 +1,14 @@
 import crypto from "crypto";
 import express, { Express, NextFunction, Request, Response } from "express";
 import helmet from "helmet";
-import { DbQueryFn, ensureRewardTicketSchema, isDatabaseConfigured, query as defaultQuery, runInTransaction } from "./db.js";
+import {
+  DbQueryFn,
+  ensureRewardTicketSchema,
+  ensureVersionAndAnalyticsSchema,
+  isDatabaseConfigured,
+  query as defaultQuery,
+  runInTransaction,
+} from "./db.js";
 import {
   clampPresignTtl,
   classifyMediaKind,
@@ -13,6 +20,15 @@ import {
   StorageProjectId,
   StorageService,
 } from "./storage.js";
+import {
+  BlockedVersionRecord,
+  compareVersions,
+  DEFAULT_UPDATE_MESSAGE,
+  evaluateVersionAccess,
+  normalizeVersion,
+  sanitizeDownloadUrl,
+  VersionPolicyRecord,
+} from "./version-policy.js";
 
 export interface AppDependencies {
   dbQuery?: DbQueryFn;
@@ -234,10 +250,15 @@ export function createApp(deps: AppDependencies = {}): Express {
       return;
     }
     if (!schemaEnsuredPromise) {
-      schemaEnsuredPromise = ensureRewardTicketSchema(dbQuery).catch((err) => {
-        schemaEnsuredPromise = null;
-        throw err;
-      });
+      schemaEnsuredPromise = Promise.all([
+        ensureRewardTicketSchema(dbQuery),
+        ensureVersionAndAnalyticsSchema(dbQuery),
+      ])
+        .then(() => undefined)
+        .catch((err) => {
+          schemaEnsuredPromise = null;
+          throw err;
+        });
     }
     return schemaEnsuredPromise;
   }
@@ -260,7 +281,7 @@ export function createApp(deps: AppDependencies = {}): Express {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
       res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Authorization,Content-Type,X-Client-App");
+      res.setHeader("Access-Control-Allow-Headers", "Authorization,Content-Type,X-Client-App,X-App-Version");
     }
     if (req.method === "OPTIONS") {
       res.status(204).end();
@@ -354,6 +375,21 @@ export function createApp(deps: AppDependencies = {}): Express {
         res.status(423).json({ error: "Application access disabled by administrator" });
         return;
       }
+      const clientVersion = getClientAppVersion(req);
+      if (clientVersion) {
+        // Best-effort non-blocking tracking for version distribution stats
+        dbQuery("UPDATE ks_sessions SET app_version = $1 WHERE id = $2 AND (app_version IS NULL OR app_version <> $1)", [
+          clientVersion,
+          row.session_id,
+        ]).catch(() => {});
+      }
+      const skipVersionGate = req.path === "/v1/auth/logout" || req.path === "/v1/version/check";
+      if (!skipVersionGate) {
+        const versionOk = await enforceVersionGate(req, res, row.role === "ADMIN");
+        if (!versionOk) {
+          return;
+        }
+      }
       req.auth = {
         sessionId: row.session_id,
         userId: row.user_id,
@@ -399,6 +435,90 @@ export function createApp(deps: AppDependencies = {}): Express {
     };
   }
 
+  function getClientAppVersion(req: Request): string | null {
+    const headerVal = req.headers["x-app-version"];
+    if (typeof headerVal === "string" && headerVal.trim()) {
+      return normalizeVersion(headerVal);
+    }
+    const queryVal = req.query?.version;
+    if (typeof queryVal === "string" && queryVal.trim()) {
+      return normalizeVersion(queryVal);
+    }
+    return null;
+  }
+
+  async function loadVersionPolicyAndBlocked(): Promise<{
+    policy: VersionPolicyRecord;
+    blocked: BlockedVersionRecord[];
+  }> {
+    await ensureTicketSchema();
+    const [policyRes, blockedRes] = await Promise.all([
+      dbQuery<{
+        enabled: boolean;
+        latest_version: string;
+        min_supported_version: string;
+        update_message: string;
+        download_url: string | null;
+        updated_at: Date | string;
+        updated_by_user_id: string | null;
+        updated_by_username: string | null;
+      }>("SELECT * FROM ks_version_policy WHERE id = 1"),
+      dbQuery<{
+        version: string;
+        reason: string | null;
+        blocked_at: Date | string;
+        blocked_by_user_id: string | null;
+        blocked_by_username: string | null;
+      }>("SELECT version, reason, blocked_at, blocked_by_user_id, blocked_by_username FROM ks_blocked_versions ORDER BY version ASC"),
+    ]);
+    const row = policyRes.rows[0];
+    const policy: VersionPolicyRecord = {
+      enabled: Boolean(row?.enabled ?? false),
+      latestVersion: row?.latest_version ? String(row.latest_version) : "1.0.0",
+      minSupportedVersion: row?.min_supported_version ? String(row.min_supported_version) : "1.0.0",
+      updateMessage: row?.update_message ? String(row.update_message) : DEFAULT_UPDATE_MESSAGE,
+      downloadUrl: row?.download_url ? String(row.download_url) : null,
+      updatedAtEpochMs: row?.updated_at ? new Date(row.updated_at).getTime() : 0,
+      updatedByUserId: row?.updated_by_user_id ? String(row.updated_by_user_id) : null,
+      updatedByUsername: row?.updated_by_username ? String(row.updated_by_username) : null,
+    };
+    const blocked: BlockedVersionRecord[] = blockedRes.rows.map((b) => ({
+      version: String(b.version),
+      reason: b.reason ? String(b.reason) : null,
+      blockedAtEpochMs: b.blocked_at ? new Date(b.blocked_at).getTime() : 0,
+      blockedByUserId: b.blocked_by_user_id ? String(b.blocked_by_user_id) : null,
+      blockedByUsername: b.blocked_by_username ? String(b.blocked_by_username) : null,
+    }));
+    return { policy, blocked };
+  }
+
+  async function enforceVersionGate(req: Request, res: Response, isAdmin: boolean): Promise<boolean> {
+    if (isAdmin) return true;
+    const { policy, blocked } = await loadVersionPolicyAndBlocked();
+    if (!policy.enabled) return true;
+    const headerVal = req.headers["x-app-version"];
+    const rawVersion = typeof headerVal === "string" ? headerVal : null;
+    const evaluation = evaluateVersionAccess(
+      policy,
+      blocked.map((b) => b.version),
+      rawVersion,
+      false
+    );
+    if (evaluation.allowed) return true;
+    res.status(426).json({
+      error: evaluation.updateMessage,
+      code: "APP_VERSION_BLOCKED",
+      status: evaluation.status,
+      reason: evaluation.reason,
+      clientVersion: evaluation.clientVersion,
+      latestVersion: evaluation.latestVersion,
+      minSupportedVersion: evaluation.minSupportedVersion,
+      updateMessage: evaluation.updateMessage,
+      downloadUrl: evaluation.downloadUrl,
+    });
+    return false;
+  }
+
   // ---------------- HEALTH (minimal readiness only; internal storage & secrets stay admin-only) ----------------
   app.get("/health", (_req, res) => {
     res.json({
@@ -417,6 +537,42 @@ export function createApp(deps: AppDependencies = {}): Express {
       ownerContactDestination: contactDestination,
       serverTimeEpochMs: Date.now(),
     });
+  });
+
+  // Remote Version Control check (admin bypass determined strictly by verified DB session role)
+  app.get("/v1/version/check", async (req, res) => {
+    try {
+      const auth = await tryResolveOptionalAuth(req);
+      const isAdmin = auth?.role === "ADMIN";
+      const { policy, blocked } = await loadVersionPolicyAndBlocked();
+      const rawVersion =
+        typeof req.headers["x-app-version"] === "string"
+          ? req.headers["x-app-version"]
+          : typeof req.query.version === "string"
+            ? req.query.version
+            : null;
+      const evaluation = evaluateVersionAccess(
+        policy,
+        blocked.map((b) => b.version),
+        rawVersion,
+        isAdmin
+      );
+      res.json({
+        ...evaluation,
+        serverTimeEpochMs: Date.now(),
+      });
+    } catch (err) {
+      const classified = classifyDbError(err, "VERSION_CHECK_FAILED", "Version policy temporarily unavailable.");
+      console.error(
+        JSON.stringify({
+          event: "version_check_failed",
+          code: classified.code,
+          pgCode: classified.pgCode,
+          status: classified.status,
+        })
+      );
+      res.status(classified.status).json({ error: classified.error, code: classified.code });
+    }
   });
 
   async function tryResolveOptionalAuth(req: Request): Promise<AuthedUser | null> {
@@ -2669,6 +2825,295 @@ export function createApp(deps: AppDependencies = {}): Express {
     }
     await dbQuery("UPDATE ks_sessions SET revoked = TRUE WHERE id = $1", [req.params.sessionId]);
     res.json({ ok: true });
+  });
+
+  // ---------------- STREAMING ANALYTICS (Non-PII) ----------------
+  const ALLOWED_ANALYTICS_EVENTS = new Set(["STARTUP", "BUFFERING", "ERROR", "URL_REFRESH", "RECOVERY"]);
+
+  app.post("/v1/analytics/streaming", requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      await ensureTicketSchema();
+      const rawEvents = Array.isArray(req.body?.events) ? req.body.events : [req.body];
+      if (rawEvents.length === 0 || rawEvents.length > 25) {
+        res.status(400).json({ error: "Provide between 1 and 25 analytics events." });
+        return;
+      }
+      const clientVersion = getClientAppVersion(req);
+      let accepted = 0;
+      for (const raw of rawEvents) {
+        if (!raw || typeof raw !== "object") continue;
+        const ev = raw as Record<string, unknown>;
+        const eventType = typeof ev.eventType === "string" ? ev.eventType.trim().toUpperCase() : "";
+        if (!ALLOWED_ANALYTICS_EVENTS.has(eventType)) continue;
+        const videoId =
+          typeof ev.videoId === "string" && isValidVideoId(ev.videoId.trim()) ? ev.videoId.trim() : null;
+        const clampInt = (v: unknown, max: number): number | null => {
+          if (v === undefined || v === null) return null;
+          const n = Number(v);
+          if (!Number.isFinite(n) || n < 0) return null;
+          return Math.min(max, Math.round(n));
+        };
+        const startupMs = clampInt(ev.startupMs, 300_000);
+        const ttffMs = clampInt(ev.ttffMs, 300_000);
+        const bufferDurationMs = clampInt(ev.bufferDurationMs, 600_000);
+        const bufferCount = clampInt(ev.bufferCount, 10_000);
+        const httpStatus = clampInt(ev.httpStatus, 599);
+        const refreshAttempts = clampInt(ev.refreshAttempts, 100);
+        const errorCategory =
+          typeof ev.errorCategory === "string" && ev.errorCategory.trim()
+            ? ev.errorCategory.trim().slice(0, 64)
+            : null;
+        const recoverySuccess =
+          typeof ev.recoverySuccess === "boolean" ? ev.recoverySuccess : null;
+        const lowDataMode = Boolean(ev.lowDataMode);
+        const evVersion =
+          (typeof ev.appVersion === "string" ? normalizeVersion(ev.appVersion) : null) ?? clientVersion;
+
+        await dbQuery(
+          `INSERT INTO ks_streaming_analytics (
+             id, event_type, video_id, startup_ms, ttff_ms, buffer_duration_ms,
+             buffer_count, http_status, error_category, refresh_attempts,
+             recovery_success, low_data_mode, app_version
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+          [
+            crypto.randomUUID(),
+            eventType,
+            videoId,
+            startupMs,
+            ttffMs,
+            bufferDurationMs,
+            bufferCount,
+            httpStatus,
+            errorCategory,
+            refreshAttempts,
+            recoverySuccess,
+            lowDataMode,
+            evVersion,
+          ]
+        );
+        accepted += 1;
+      }
+      if (accepted === 0) {
+        res.status(400).json({ error: "No valid streaming analytics events provided." });
+        return;
+      }
+      res.status(202).json({ ok: true, accepted });
+    } catch (err) {
+      const classified = classifyDbError(err, "ANALYTICS_WRITE_FAILED", "Unable to store streaming analytics.");
+      console.error(
+        JSON.stringify({
+          event: "streaming_analytics_write_failed",
+          code: classified.code,
+          pgCode: classified.pgCode,
+          status: classified.status,
+        })
+      );
+      res.status(classified.status).json({ error: classified.error, code: classified.code });
+    }
+  });
+
+  app.get("/v1/admin/analytics/streaming", requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      await ensureTicketSchema();
+      const [summaryRes, errorsRes] = await Promise.all([
+        dbQuery<{
+          total_events: string;
+          startup_count: string;
+          avg_startup_ms: string | null;
+          avg_ttff_ms: string | null;
+          total_buffer_events: string;
+          total_buffer_duration_ms: string;
+          error_count: string;
+          url_refresh_count: string;
+          recovery_attempts: string;
+          recovery_successes: string;
+        }>(
+          `SELECT
+             COUNT(*)::text AS total_events,
+             COUNT(*) FILTER (WHERE event_type = 'STARTUP')::text AS startup_count,
+             ROUND(AVG(startup_ms) FILTER (WHERE startup_ms IS NOT NULL))::text AS avg_startup_ms,
+             ROUND(AVG(ttff_ms) FILTER (WHERE ttff_ms IS NOT NULL))::text AS avg_ttff_ms,
+             COUNT(*) FILTER (WHERE event_type = 'BUFFERING')::text AS total_buffer_events,
+             COALESCE(SUM(buffer_duration_ms), 0)::text AS total_buffer_duration_ms,
+             COUNT(*) FILTER (WHERE event_type = 'ERROR')::text AS error_count,
+             COUNT(*) FILTER (WHERE event_type = 'URL_REFRESH')::text AS url_refresh_count,
+             COUNT(*) FILTER (WHERE event_type = 'RECOVERY')::text AS recovery_attempts,
+             COUNT(*) FILTER (WHERE event_type = 'RECOVERY' AND recovery_success = TRUE)::text AS recovery_successes
+           FROM ks_streaming_analytics`
+        ),
+        dbQuery<{ error_category: string | null; http_status: number | null; cnt: string }>(
+          `SELECT error_category, http_status, COUNT(*)::text AS cnt
+             FROM ks_streaming_analytics
+            WHERE event_type = 'ERROR'
+            GROUP BY error_category, http_status
+            ORDER BY COUNT(*) DESC
+            LIMIT 10`
+        ),
+      ]);
+      const s = summaryRes.rows[0];
+      res.json({
+        totalEvents: Number(s?.total_events ?? 0),
+        startupCount: Number(s?.startup_count ?? 0),
+        avgStartupMs: s?.avg_startup_ms !== null && s?.avg_startup_ms !== undefined ? Number(s.avg_startup_ms) : null,
+        avgTtffMs: s?.avg_ttff_ms !== null && s?.avg_ttff_ms !== undefined ? Number(s.avg_ttff_ms) : null,
+        totalBufferEvents: Number(s?.total_buffer_events ?? 0),
+        totalBufferDurationMs: Number(s?.total_buffer_duration_ms ?? 0),
+        errorCount: Number(s?.error_count ?? 0),
+        urlRefreshCount: Number(s?.url_refresh_count ?? 0),
+        recoveryAttempts: Number(s?.recovery_attempts ?? 0),
+        recoverySuccesses: Number(s?.recovery_successes ?? 0),
+        topErrors: errorsRes.rows.map((e) => ({
+          errorCategory: e.error_category ?? "UNKNOWN",
+          httpStatus: e.http_status ?? null,
+          count: Number(e.cnt),
+        })),
+      });
+    } catch (err) {
+      const classified = classifyDbError(err, "ANALYTICS_READ_FAILED", "Unable to load streaming analytics.");
+      res.status(classified.status).json({ error: classified.error, code: classified.code });
+    }
+  });
+
+  // ---------------- ADMIN REMOTE VERSION CONTROL ----------------
+  app.get("/v1/admin/version-policy", requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      const { policy, blocked } = await loadVersionPolicyAndBlocked();
+      const distRes = await dbQuery<{ version: string; active_users: string; active_sessions: string }>(
+        `SELECT COALESCE(NULLIF(TRIM(s.app_version), ''), 'unknown') AS version,
+                COUNT(DISTINCT s.user_id)::text AS active_users,
+                COUNT(*)::text AS active_sessions
+           FROM ks_sessions s
+          WHERE s.revoked = FALSE AND s.expires_at > NOW()
+          GROUP BY COALESCE(NULLIF(TRIM(s.app_version), ''), 'unknown')
+          ORDER BY COUNT(DISTINCT s.user_id) DESC`
+      );
+      const blockedList = blocked.map((b) => b.version);
+      res.json({
+        policy,
+        blockedVersions: blocked,
+        versionDistribution: distRes.rows.map((r) => {
+          const evalResult =
+            r.version === "unknown"
+              ? null
+              : evaluateVersionAccess(policy, blockedList, r.version, false);
+          return {
+            version: String(r.version),
+            activeUsers: Number(r.active_users ?? 0),
+            activeSessions: Number(r.active_sessions ?? 0),
+            status: evalResult ? evalResult.status : policy.enabled ? "BLOCKED" : "ALLOWED",
+          };
+        }),
+        serverTimeEpochMs: Date.now(),
+      });
+    } catch (err) {
+      const classified = classifyDbError(err, "VERSION_POLICY_READ_FAILED", "Unable to load version policy.");
+      res.status(classified.status).json({ error: classified.error, code: classified.code });
+    }
+  });
+
+  app.put("/v1/admin/version-policy", requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      await ensureTicketSchema();
+      const body = req.body ?? {};
+      if (typeof body.enabled !== "boolean") {
+        res.status(400).json({ error: "Field 'enabled' must be a boolean." });
+        return;
+      }
+      const latestVersion = normalizeVersion(body.latestVersion);
+      const minSupportedVersion = normalizeVersion(body.minSupportedVersion);
+      if (!latestVersion || !minSupportedVersion) {
+        res.status(400).json({ error: "latestVersion and minSupportedVersion must be valid numeric versions (e.g. 1.0.0)." });
+        return;
+      }
+      if (compareVersions(minSupportedVersion, latestVersion) > 0) {
+        res.status(400).json({ error: "minSupportedVersion cannot be higher than latestVersion." });
+        return;
+      }
+      const rawMessage = typeof body.updateMessage === "string" ? body.updateMessage.trim() : DEFAULT_UPDATE_MESSAGE;
+      const updateMessage = (rawMessage || DEFAULT_UPDATE_MESSAGE).slice(0, 500);
+      const urlCheck = sanitizeDownloadUrl(body.downloadUrl);
+      if (!urlCheck.valid) {
+        res.status(400).json({ error: "downloadUrl must be a valid https:// URL or empty." });
+        return;
+      }
+
+      await dbQuery(
+        `INSERT INTO ks_version_policy (
+           id, enabled, latest_version, min_supported_version, update_message,
+           download_url, updated_at, updated_by_user_id, updated_by_username
+         ) VALUES (1, $1, $2, $3, $4, $5, NOW(), $6, $7)
+         ON CONFLICT (id) DO UPDATE SET
+           enabled = EXCLUDED.enabled,
+           latest_version = EXCLUDED.latest_version,
+           min_supported_version = EXCLUDED.min_supported_version,
+           update_message = EXCLUDED.update_message,
+           download_url = EXCLUDED.download_url,
+           updated_at = NOW(),
+           updated_by_user_id = EXCLUDED.updated_by_user_id,
+           updated_by_username = EXCLUDED.updated_by_username`,
+        [
+          body.enabled,
+          latestVersion,
+          minSupportedVersion,
+          updateMessage,
+          urlCheck.value,
+          req.auth!.userId,
+          req.auth!.username,
+        ]
+      );
+      const { policy, blocked } = await loadVersionPolicyAndBlocked();
+      res.json({ policy, blockedVersions: blocked, serverTimeEpochMs: Date.now() });
+    } catch (err) {
+      const classified = classifyDbError(err, "VERSION_POLICY_UPDATE_FAILED", "Unable to update version policy.");
+      res.status(classified.status).json({ error: classified.error, code: classified.code });
+    }
+  });
+
+  app.post("/v1/admin/version-policy/blocked", requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      await ensureTicketSchema();
+      const version = normalizeVersion(req.body?.version);
+      if (!version) {
+        res.status(400).json({ error: "Valid numeric version string required (e.g. 1.0 or 1.0.0)." });
+        return;
+      }
+      const reason =
+        typeof req.body?.reason === "string" && req.body.reason.trim()
+          ? req.body.reason.trim().slice(0, 240)
+          : null;
+      await dbQuery(
+        `INSERT INTO ks_blocked_versions (version, reason, blocked_at, blocked_by_user_id, blocked_by_username)
+         VALUES ($1, $2, NOW(), $3, $4)
+         ON CONFLICT (version) DO UPDATE SET
+           reason = EXCLUDED.reason,
+           blocked_at = NOW(),
+           blocked_by_user_id = EXCLUDED.blocked_by_user_id,
+           blocked_by_username = EXCLUDED.blocked_by_username`,
+        [version, reason, req.auth!.userId, req.auth!.username]
+      );
+      const { policy, blocked } = await loadVersionPolicyAndBlocked();
+      res.status(201).json({ policy, blockedVersions: blocked, serverTimeEpochMs: Date.now() });
+    } catch (err) {
+      const classified = classifyDbError(err, "VERSION_BLOCK_FAILED", "Unable to block version.");
+      res.status(classified.status).json({ error: classified.error, code: classified.code });
+    }
+  });
+
+  app.delete("/v1/admin/version-policy/blocked/:version", requireAuth, requireAdmin, async (req, res) => {
+    try {
+      await ensureTicketSchema();
+      const version = normalizeVersion(req.params.version);
+      if (!version) {
+        res.status(400).json({ error: "Valid numeric version string required." });
+        return;
+      }
+      await dbQuery("DELETE FROM ks_blocked_versions WHERE version = $1", [version]);
+      const { policy, blocked } = await loadVersionPolicyAndBlocked();
+      res.json({ policy, blockedVersions: blocked, serverTimeEpochMs: Date.now() });
+    } catch (err) {
+      const classified = classifyDbError(err, "VERSION_UNBLOCK_FAILED", "Unable to unblock version.");
+      res.status(classified.status).json({ error: classified.error, code: classified.code });
+    }
   });
 
   // Catch-all 404 with safe diagnostic path/method/code (never leaks headers or secrets)

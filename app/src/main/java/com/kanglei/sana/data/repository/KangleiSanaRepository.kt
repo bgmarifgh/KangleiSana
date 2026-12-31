@@ -12,9 +12,11 @@ import com.kanglei.sana.data.local.SavedVideoEntity
 import com.kanglei.sana.data.local.WatchedHistoryEntity
 import com.kanglei.sana.data.remote.AdminOverviewResponse
 import com.kanglei.sana.data.remote.AdminUserDto
+import com.kanglei.sana.data.remote.AdminVersionPolicyResponse
 import com.kanglei.sana.data.remote.AuthResponse
 import com.kanglei.sana.data.remote.BackendControlsDto
 import com.kanglei.sana.data.remote.BgmCloudApiService
+import com.kanglei.sana.data.remote.BlockVersionRequest
 import com.kanglei.sana.data.remote.CompleteAdRequest
 import com.kanglei.sana.data.remote.CompleteAdResponse
 import com.kanglei.sana.data.remote.CreateBatchRequest
@@ -30,10 +32,15 @@ import com.kanglei.sana.data.remote.RegisterRequest
 import com.kanglei.sana.data.remote.RegisterResponse
 import com.kanglei.sana.data.remote.RewardVerifyRequest
 import com.kanglei.sana.data.remote.SecretCodeRequest
+import com.kanglei.sana.data.remote.StreamingAnalyticsBatchRequest
+import com.kanglei.sana.data.remote.StreamingAnalyticsEventDto
+import com.kanglei.sana.data.remote.StreamingAnalyticsSummaryDto
 import com.kanglei.sana.data.remote.TicketBatchDto
 import com.kanglei.sana.data.remote.TicketSummaryDto
 import com.kanglei.sana.data.remote.TicketsMeResponse
+import com.kanglei.sana.data.remote.UpdateVersionPolicyRequest
 import com.kanglei.sana.data.remote.UserStatusUpdateRequest
+import com.kanglei.sana.data.remote.VersionCheckResponse
 import com.kanglei.sana.data.remote.VisibilityUpdateRequest
 import com.kanglei.sana.data.remote.WatchedUpdateRequest
 import com.kanglei.sana.player.MediaKind
@@ -124,13 +131,23 @@ data class ApiDiagnostic(
     }
 }
 
+data class VersionBlockInfo(
+    val currentVersion: String?,
+    val latestVersion: String,
+    val minSupportedVersion: String,
+    val updateMessage: String,
+    val downloadUrl: String?,
+    val reason: String? = null
+)
+
 sealed interface RepoResult<out T> {
     data class Success<T>(val data: T) : RepoResult<T>
     data class Failure(
         val message: String,
         val requiresReauth: Boolean = false,
         val unconfigured: Boolean = false,
-        val diagnostic: ApiDiagnostic? = null
+        val diagnostic: ApiDiagnostic? = null,
+        val versionBlock: VersionBlockInfo? = null
     ) : RepoResult<Nothing>
 }
 
@@ -617,6 +634,56 @@ class KangleiSanaRepository(
         }
     }
 
+    suspend fun checkAppVersion(): RepoResult<VersionCheckResponse> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall(defaultMethod = "GET", defaultPath = "/v1/version/check") {
+            api.checkVersion()
+        }
+    }
+
+    suspend fun submitStreamingAnalytics(events: List<StreamingAnalyticsEventDto>): RepoResult<Int> {
+        val api = apiService ?: return unconfiguredFailure()
+        if (events.isEmpty()) return RepoResult.Success(0)
+        return executeApiCall(defaultMethod = "POST", defaultPath = "/v1/analytics/streaming") {
+            api.submitStreamingAnalytics(StreamingAnalyticsBatchRequest(events)).accepted
+        }
+    }
+
+    suspend fun fetchAdminStreamingAnalytics(windowHours: Int = 24): RepoResult<StreamingAnalyticsSummaryDto> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall(defaultMethod = "GET", defaultPath = "/v1/admin/analytics/streaming") {
+            api.getAdminStreamingAnalytics(windowHours = windowHours)
+        }
+    }
+
+    suspend fun fetchAdminVersionPolicy(): RepoResult<AdminVersionPolicyResponse> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall(defaultMethod = "GET", defaultPath = "/v1/admin/version-policy") {
+            api.getAdminVersionPolicy()
+        }
+    }
+
+    suspend fun updateAdminVersionPolicy(request: UpdateVersionPolicyRequest): RepoResult<AdminVersionPolicyResponse> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall(defaultMethod = "PUT", defaultPath = "/v1/admin/version-policy") {
+            api.updateAdminVersionPolicy(request)
+        }
+    }
+
+    suspend fun blockAppVersion(version: String, reason: String? = null): RepoResult<AdminVersionPolicyResponse> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall(defaultMethod = "POST", defaultPath = "/v1/admin/version-policy/blocked") {
+            api.blockVersion(BlockVersionRequest(version = version.trim(), reason = reason?.trim()?.takeIf { it.isNotEmpty() }))
+        }
+    }
+
+    suspend fun unblockAppVersion(version: String): RepoResult<AdminVersionPolicyResponse> {
+        val api = apiService ?: return unconfiguredFailure()
+        return executeApiCall(defaultMethod = "DELETE", defaultPath = "/v1/admin/version-policy/blocked/$version") {
+            api.unblockVersion(version.trim())
+        }
+    }
+
     private suspend fun persistAuth(res: AuthResponse): StoredSession {
         val session = StoredSession(
             sessionId = res.sessionId,
@@ -701,6 +768,23 @@ class KangleiSanaRepository(
                 409 -> RepoResult.Failure(backendMsg ?: "Request could not be completed.", diagnostic = diag)
                 410 -> RepoResult.Failure(backendMsg ?: "Requested ticket has expired.", diagnostic = diag)
                 423 -> RepoResult.Failure(backendMsg ?: "Feature disabled by administrator.", diagnostic = diag)
+                426 -> {
+                    val block = VersionBlockInfo(
+                        currentVersion = json?.optString("clientVersion")?.takeIf { it.isNotBlank() },
+                        latestVersion = json?.optString("latestVersion")?.takeIf { it.isNotBlank() } ?: "1.0.0",
+                        minSupportedVersion = json?.optString("minSupportedVersion")?.takeIf { it.isNotBlank() } ?: "1.0.0",
+                        updateMessage = json?.optString("updateMessage")?.takeIf { it.isNotBlank() }
+                            ?: backendMsg
+                            ?: "A newer version of KangleiSana is required to continue.",
+                        downloadUrl = json?.optString("downloadUrl")?.takeIf { it.startsWith("https://") },
+                        reason = json?.optString("reason")?.takeIf { it.isNotBlank() }
+                    )
+                    RepoResult.Failure(
+                        message = block.updateMessage,
+                        diagnostic = diag,
+                        versionBlock = block
+                    )
+                }
                 else -> RepoResult.Failure(backendMsg ?: "Service temporarily unavailable. Please try again.", diagnostic = diag)
             }
         } catch (e: IOException) {

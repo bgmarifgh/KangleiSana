@@ -322,6 +322,57 @@ class MandatoryReauthAndRestoreTest {
             )
         }
 
+        override suspend fun checkVersion(): com.kanglei.sana.data.remote.VersionCheckResponse =
+            com.kanglei.sana.data.remote.VersionCheckResponse(allowed = true, blocked = false)
+
+        override suspend fun submitStreamingAnalytics(
+            request: com.kanglei.sana.data.remote.StreamingAnalyticsBatchRequest
+        ): com.kanglei.sana.data.remote.StreamingAnalyticsIngestResponse =
+            com.kanglei.sana.data.remote.StreamingAnalyticsIngestResponse(accepted = request.events.size)
+
+        override suspend fun getAdminStreamingAnalytics(
+            windowHours: Int
+        ): com.kanglei.sana.data.remote.StreamingAnalyticsSummaryDto =
+            com.kanglei.sana.data.remote.StreamingAnalyticsSummaryDto(windowHours = windowHours)
+
+        override suspend fun getAdminVersionPolicy(): com.kanglei.sana.data.remote.AdminVersionPolicyResponse =
+            com.kanglei.sana.data.remote.AdminVersionPolicyResponse(
+                policy = com.kanglei.sana.data.remote.VersionPolicyDto()
+            )
+
+        override suspend fun updateAdminVersionPolicy(
+            request: com.kanglei.sana.data.remote.UpdateVersionPolicyRequest
+        ): com.kanglei.sana.data.remote.AdminVersionPolicyResponse =
+            com.kanglei.sana.data.remote.AdminVersionPolicyResponse(
+                policy = com.kanglei.sana.data.remote.VersionPolicyDto(
+                    enabled = request.enabled,
+                    latestVersion = request.latestVersion,
+                    minSupportedVersion = request.minSupportedVersion,
+                    updateMessage = request.updateMessage,
+                    downloadUrl = request.downloadUrl
+                )
+            )
+
+        override suspend fun blockVersion(
+            request: com.kanglei.sana.data.remote.BlockVersionRequest
+        ): com.kanglei.sana.data.remote.AdminVersionPolicyResponse =
+            com.kanglei.sana.data.remote.AdminVersionPolicyResponse(
+                policy = com.kanglei.sana.data.remote.VersionPolicyDto(),
+                blockedVersions = listOf(
+                    com.kanglei.sana.data.remote.BlockedVersionDto(
+                        version = request.version,
+                        reason = request.reason
+                    )
+                )
+            )
+
+        override suspend fun unblockVersion(
+            version: String
+        ): com.kanglei.sana.data.remote.AdminVersionPolicyResponse =
+            com.kanglei.sana.data.remote.AdminVersionPolicyResponse(
+                policy = com.kanglei.sana.data.remote.VersionPolicyDto()
+            )
+
         private fun defaultControls() = BackendControlsDto(
             appAccessEnabled = true,
             streamingEnabled = true,

@@ -20,7 +20,10 @@ class MainActivity : ComponentActivity() {
             adsManager = app.container.unityAdsManager,
             playbackStateStore = app.container.playbackStateStore,
             homePreferencesStore = app.container.homePreferencesStore,
-            deviceIdStore = app.container.deviceIdStore
+            deviceIdStore = app.container.deviceIdStore,
+            videoCacheManager = app.container.videoCacheManager,
+            mediaThumbnailLoader = app.container.mediaThumbnailLoader,
+            onLowDataModeChanged = app.container::updateLowDataModeFlag
         )
     }
 
@@ -47,6 +50,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         SecureFlagController.enable(this)
+        viewModel.checkAppVersion()
     }
 
     override fun onPause() {

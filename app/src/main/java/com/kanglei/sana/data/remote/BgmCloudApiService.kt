@@ -1,6 +1,7 @@
 package com.kanglei.sana.data.remote
 
 import retrofit2.http.Body
+import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.Header
 import retrofit2.http.PATCH
@@ -110,4 +111,27 @@ interface BgmCloudApiService {
     suspend fun getMyTickets(
         @Header("X-Device-Id") deviceId: String
     ): TicketsMeResponse
+
+    @GET("v1/version/check")
+    suspend fun checkVersion(): VersionCheckResponse
+
+    @POST("v1/analytics/streaming")
+    suspend fun submitStreamingAnalytics(@Body request: StreamingAnalyticsBatchRequest): StreamingAnalyticsIngestResponse
+
+    @GET("v1/admin/analytics/streaming")
+    suspend fun getAdminStreamingAnalytics(
+        @Query("windowHours") windowHours: Int = 24
+    ): StreamingAnalyticsSummaryDto
+
+    @GET("v1/admin/version-policy")
+    suspend fun getAdminVersionPolicy(): AdminVersionPolicyResponse
+
+    @PUT("v1/admin/version-policy")
+    suspend fun updateAdminVersionPolicy(@Body request: UpdateVersionPolicyRequest): AdminVersionPolicyResponse
+
+    @POST("v1/admin/version-policy/blocked")
+    suspend fun blockVersion(@Body request: BlockVersionRequest): AdminVersionPolicyResponse
+
+    @DELETE("v1/admin/version-policy/blocked/{version}")
+    suspend fun unblockVersion(@Path("version") version: String): AdminVersionPolicyResponse
 }

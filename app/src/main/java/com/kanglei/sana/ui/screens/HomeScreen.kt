@@ -77,6 +77,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import coil.compose.SubcomposeAsyncImage
+import coil.request.ImageRequest
 import com.kanglei.sana.core.security.AccessTimerClock
 import com.kanglei.sana.data.repository.StreamUrlTicket
 import com.kanglei.sana.player.MediaThumbnailLoader
@@ -131,6 +132,7 @@ fun HomeScreen(
     onDismissSecretKey: () -> Unit = {},
     onOpenCreateAccount: () -> Unit = {},
     onOpenTickets: () -> Unit = {},
+    lowDataMode: Boolean = false,
     onSaveVideo: (CachedVideoEntity) -> Unit,
     onDismissBanner: () -> Unit
 ) {
@@ -588,6 +590,7 @@ fun HomeScreen(
                             streamingEnabled = controls.streamingEnabled,
                             thumbnailLoader = thumbnailLoader,
                             resolveStreamTicket = resolveStreamTicket,
+                            lowDataMode = lowDataMode,
                             onPlay = {
                                 if (onOpenMediaItem != null) onOpenMediaItem(video) else onOpenFeedAt(index)
                             },
@@ -712,16 +715,18 @@ private fun VideoPreviewGridCard(
     streamingEnabled: Boolean,
     thumbnailLoader: MediaThumbnailLoader?,
     resolveStreamTicket: (suspend (String, Boolean) -> StreamUrlTicket?)?,
+    lowDataMode: Boolean = false,
     onPlay: () -> Unit,
     onSave: () -> Unit
 ) {
     val playable = video.available && streamingEnabled
     val orientationTag = if (isImage) "IMG" else if (video.width > video.height) "LAND" else "PORT"
+    val context = LocalContext.current
 
     var imageUrl by remember(video.id) { mutableStateOf<String?>(null) }
     var videoThumbBitmap by remember(video.id) { mutableStateOf<Bitmap?>(null) }
 
-    LaunchedEffect(video.id, isImage, playable, thumbnailLoader) {
+    LaunchedEffect(video.id, isImage, playable, thumbnailLoader, lowDataMode) {
         if (!playable || thumbnailLoader == null || resolveStreamTicket == null) return@LaunchedEffect
         if (isImage) {
             val ticket = resolveStreamTicket(video.id, false)
@@ -735,7 +740,11 @@ private fun VideoPreviewGridCard(
                 return@LaunchedEffect
             }
             val ticket = resolveStreamTicket(video.id, false) ?: return@LaunchedEffect
-            val extracted = thumbnailLoader.loadOrExtractVideoFrame(video.id, ticket.signedUrl)
+            val extracted = thumbnailLoader.loadOrExtractVideoFrame(
+                videoId = video.id,
+                signedUrl = ticket.signedUrl,
+                lowDataMode = lowDataMode
+            )
             if (extracted != null) {
                 videoThumbBitmap = thumbnailLoader.decodeLocalThumbBitmap(extracted)
             }
@@ -759,8 +768,16 @@ private fun VideoPreviewGridCard(
                 .border(1.dp, CrimsonDeep)
         ) {
             if (isImage && !imageUrl.isNullOrBlank() && thumbnailLoader != null) {
+                val requestSize = if (lowDataMode) 240 else 360
+                val imgRequest = remember(imageUrl, requestSize) {
+                    ImageRequest.Builder(context)
+                        .data(imageUrl)
+                        .size(requestSize)
+                        .crossfade(false)
+                        .build()
+                }
                 SubcomposeAsyncImage(
-                    model = imageUrl,
+                    model = imgRequest,
                     imageLoader = thumbnailLoader.imageLoader,
                     contentDescription = stringResource(R.string.cd_image_preview),
                     contentScale = ContentScale.Crop,
