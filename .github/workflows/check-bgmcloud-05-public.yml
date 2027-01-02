@@ -1,0 +1,345 @@
+name: Check BGMCloud-05 Public Access (Read-Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_key:
+        description: "Optional known bgmCloud-05 image object key (blank = lookup 1 from Neon ks_videos)"
+        required: false
+        default: ""
+        type: string
+      video_key:
+        description: "Optional known bgmCloud-05 MP4 object key (blank = lookup 1 from Neon ks_videos)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check_public_access:
+    name: Identify Provider & Test Anonymous GET/HEAD (bgmCloud-05)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install backend dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Check Neon default branch vs br-lucky-art-brxqpi9f
+        env:
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
+          TARGET_BRANCH_ID: br-lucky-art-brxqpi9f
+        run: |
+          set +x
+          node --input-type=module <<'EOF'
+          const apiKey = process.env.NEON_API_KEY?.trim() || "";
+          const projectId = process.env.NEON_PROJECT_ID?.trim() || "";
+          const targetBranchId = process.env.TARGET_BRANCH_ID;
+
+          if (!apiKey || !projectId) {
+            console.log(JSON.stringify({
+              check: "neon_branch_target",
+              status: "skipped_missing_neon_secrets",
+              hasNeonApiKey: Boolean(apiKey),
+              hasNeonProjectId: Boolean(projectId),
+            }, null, 2));
+            process.exit(0);
+          }
+
+          try {
+            const res = await fetch(
+              `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/branches`,
+              {
+                headers: {
+                  Authorization: `Bearer ${apiKey}`,
+                  Accept: "application/json",
+                },
+                signal: AbortSignal.timeout(8000),
+              }
+            );
+            if (!res.ok) {
+              console.log(JSON.stringify({
+                check: "neon_branch_target",
+                httpStatus: res.status,
+                status: "api_error",
+              }, null, 2));
+              process.exit(0);
+            }
+            const data = await res.json();
+            const branches = Array.isArray(data.branches) ? data.branches : [];
+            const defaultBranch = branches.find((b) => b.default === true || b.primary === true) || null;
+            const targetBranch = branches.find((b) => b.id === targetBranchId) || null;
+            console.log(JSON.stringify({
+              check: "neon_branch_target",
+              httpStatus: res.status,
+              targetBranchId,
+              targetBranchExists: Boolean(targetBranch),
+              targetBranchIsDefault: Boolean(
+                targetBranch && (targetBranch.default === true || targetBranch.primary === true)
+              ),
+              defaultBranchId: defaultBranch ? defaultBranch.id : null,
+            }, null, 2));
+          } catch {
+            console.log(JSON.stringify({
+              check: "neon_branch_target",
+              status: "network_error",
+            }, null, 2));
+          }
+          EOF
+
+      - name: Identify bgmCloud-05 provider & probe unauthenticated public access
+        env:
+          BGMCLOUD_05_ENDPOINT: ${{ secrets.BGMCLOUD_05_ENDPOINT }}
+          BGMCLOUD_05_BUCKET: ${{ secrets.BGMCLOUD_05_BUCKET }}
+          BGMCLOUD_05_PUBLIC_BASE_URL: ${{ secrets.BGMCLOUD_05_PUBLIC_BASE_URL }}
+          BGMCLOUD_05_PUBLIC_READ: ${{ secrets.BGMCLOUD_05_PUBLIC_READ }}
+          BGMCLOUD_05_FORCE_PATH_STYLE: ${{ secrets.BGMCLOUD_05_FORCE_PATH_STYLE }}
+          BGMCLOUD_05_REGION: ${{ secrets.BGMCLOUD_05_REGION }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          INPUT_IMAGE_KEY: ${{ inputs.image_key }}
+          INPUT_VIDEO_KEY: ${{ inputs.video_key }}
+        run: |
+          set +x
+          node --input-type=module <<'EOF'
+          import pg from "pg";
+
+          function detectProvider(host) {
+            const h = (host || "").toLowerCase();
+            if (!h) return "missing_endpoint";
+            if (h.endsWith(".r2.cloudflarestorage.com") || h.endsWith(".r2.dev")) return "cloudflare_r2";
+            if (h === "storage.googleapis.com") return "google_cloud_storage";
+            if (h === "fly.storage.tigris.dev" || h.endsWith(".storage.tigris.dev")) return "tigris";
+            if (h.endsWith(".amazonaws.com") || h.endsWith(".amazonaws.com.cn")) return "aws_s3";
+            if (h.endsWith(".backblazeb2.com")) return "backblaze_b2";
+            if (h.endsWith(".wasabisys.com")) return "wasabi";
+            if (h.endsWith(".digitaloceanspaces.com")) return "digitalocean_spaces";
+            if (h.endsWith(".linodeobjects.com")) return "linode_akamai";
+            if (h.endsWith(".vultrobjects.com")) return "vultr";
+            if (h.endsWith(".contabostorage.com")) return "contabo";
+            if (h.endsWith(".scw.cloud")) return "scaleway";
+            if (h.endsWith(".aliyuncs.com")) return "aliyun_oss";
+            if (h.endsWith(".supabase.co")) return "supabase_storage";
+            if (/\.idrivee2(?:-\d+)?\.com$/.test(h)) return "idrive_e2";
+            if (h.includes(".compat.objectstorage.") && h.endsWith(".oraclecloud.com")) return "oracle_cloud";
+            if (h === "gateway.storjshare.io") return "storj";
+            return "unknown_s3_compatible";
+          }
+
+          function encodeKey(key) {
+            return key
+              .trim()
+              .replace(/^\/+/, "")
+              .split("/")
+              .map((s) =>
+                encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+              )
+              .join("/");
+          }
+
+          function safeUrlParts(raw) {
+            if (!raw || !raw.trim()) return null;
+            try {
+              const u = new URL(raw.trim());
+              return {
+                protocol: u.protocol,
+                hostname: u.hostname,
+                pathname: u.pathname.replace(/\/+$/, "") || "/",
+                origin: u.origin,
+                trailingSlash: raw.trim().endsWith("/"),
+              };
+            } catch {
+              return { invalid: true };
+            }
+          }
+
+          const rawEndpoint = process.env.BGMCLOUD_05_ENDPOINT ?? "";
+          const rawPublicBase = process.env.BGMCLOUD_05_PUBLIC_BASE_URL ?? "";
+          const rawBucket = (process.env.BGMCLOUD_05_BUCKET ?? "").trim() || "telegram-archive";
+          const endpointParts = safeUrlParts(rawEndpoint);
+          const publicBaseParts = safeUrlParts(rawPublicBase);
+
+          console.log(JSON.stringify({
+            check: "bgmcloud_05_provider_identification",
+            endpointHostname: endpointParts?.hostname ?? null,
+            endpointPath: endpointParts?.pathname ?? null,
+            endpointTrailingSlash: endpointParts?.trailingSlash ?? null,
+            detectedProvider: endpointParts?.hostname ? detectProvider(endpointParts.hostname) : "unknown_or_missing",
+            configuredRegion: (process.env.BGMCLOUD_05_REGION ?? "").trim() || "unset",
+            publicBaseUrlConfigured: Boolean(publicBaseParts && !publicBaseParts.invalid),
+            publicBaseHostname: publicBaseParts?.hostname ?? null,
+            publicBasePath: publicBaseParts?.pathname ?? null,
+            publicReadEnv: (process.env.BGMCLOUD_05_PUBLIC_READ ?? "").trim() || "unset (backend defaults to true)",
+            forcePathStyleEnv: (process.env.BGMCLOUD_05_FORCE_PATH_STYLE ?? "").trim() || "unset (backend infers)",
+            bucket: rawBucket,
+          }, null, 2));
+
+          let imageKey = (process.env.INPUT_IMAGE_KEY ?? "").trim();
+          let videoKey = (process.env.INPUT_VIDEO_KEY ?? "").trim();
+          let dbBucket = null;
+
+          if ((!imageKey || !videoKey) && process.env.NEON_DATABASE_URL?.trim()) {
+            const client = new pg.Client({
+              connectionString: process.env.NEON_DATABASE_URL.trim(),
+              ssl: { rejectUnauthorized: true },
+            });
+            try {
+              await client.connect();
+              if (!imageKey) {
+                const imgRes = await client.query(
+                  `SELECT object_key, bucket_name
+                     FROM ks_videos
+                    WHERE storage_project = 'bgmCloud-05'
+                      AND available = TRUE
+                      AND object_key ~* '\\.(jpg|jpeg|png|webp|gif|avif)$'
+                    ORDER BY id ASC
+                    LIMIT 1`
+                );
+                if (imgRes.rows[0]?.object_key) {
+                  imageKey = String(imgRes.rows[0].object_key).trim();
+                  dbBucket = dbBucket || (imgRes.rows[0].bucket_name ? String(imgRes.rows[0].bucket_name).trim() : null);
+                }
+              }
+              if (!videoKey) {
+                const vidRes = await client.query(
+                  `SELECT object_key, bucket_name
+                     FROM ks_videos
+                    WHERE storage_project = 'bgmCloud-05'
+                      AND available = TRUE
+                      AND object_key ~* '\\.mp4$'
+                    ORDER BY id ASC
+                    LIMIT 1`
+                );
+                if (vidRes.rows[0]?.object_key) {
+                  videoKey = String(vidRes.rows[0].object_key).trim();
+                  dbBucket = dbBucket || (vidRes.rows[0].bucket_name ? String(vidRes.rows[0].bucket_name).trim() : null);
+                }
+              }
+            } catch (err) {
+              console.log(JSON.stringify({
+                check: "sample_key_lookup",
+                status: "db_error",
+                pgCode: err && typeof err === "object" && "code" in err ? err.code : null,
+              }, null, 2));
+            } finally {
+              await client.end().catch(() => {});
+            }
+          }
+
+          const bucket = dbBucket || rawBucket;
+
+          function buildCandidateBases() {
+            const bases = [];
+            if (publicBaseParts && !publicBaseParts.invalid && publicBaseParts.protocol === "https:") {
+              const p = publicBaseParts.pathname === "/" ? "" : publicBaseParts.pathname;
+              bases.push({ style: "public_base_url", host: publicBaseParts.hostname, base: `${publicBaseParts.origin}${p}` });
+            }
+            if (endpointParts && !endpointParts.invalid && endpointParts.protocol === "https:") {
+              const lowerBucket = bucket.toLowerCase();
+              let host = endpointParts.hostname;
+              let p = endpointParts.pathname === "/" ? "" : endpointParts.pathname;
+              if (p.toLowerCase() === `/${lowerBucket}` || p.toLowerCase().endsWith(`/${lowerBucket}`)) {
+                p = p.slice(0, p.length - lowerBucket.length - 1);
+              }
+              if (host.toLowerCase().startsWith(`${lowerBucket}.`)) {
+                const stripped = host.slice(bucket.length + 1);
+                if (stripped.includes(".")) host = stripped;
+              }
+              const port = endpointParts.origin.match(/:\d+$/)?.[0] || "";
+              bases.push({
+                style: "endpoint_path_style",
+                host,
+                base: `https://${host}${port}${p}/${encodeURIComponent(bucket)}`,
+              });
+              bases.push({
+                style: "endpoint_virtual_host",
+                host: `${bucket}.${host}`,
+                base: `https://${bucket}.${host}${port}${p}`,
+              });
+            }
+            return bases;
+          }
+
+          async function probeAnonymous(kind, style, host, url) {
+            const out = {
+              kind,
+              style,
+              host,
+              headStatus: null,
+              rangeGetStatus: null,
+              contentType: null,
+              acceptRanges: null,
+              hasContentRange: false,
+              bytesReceived: 0,
+              publiclyReadable: false,
+            };
+            try {
+              const h = await fetch(url, { method: "HEAD", redirect: "follow", signal: AbortSignal.timeout(8000) });
+              out.headStatus = h.status;
+              out.acceptRanges = h.headers.get("accept-ranges");
+              out.contentType = h.headers.get("content-type");
+              await h.body?.cancel?.();
+            } catch {
+              out.headStatus = "network_error";
+            }
+            try {
+              const g = await fetch(url, {
+                method: "GET",
+                headers: { Range: "bytes=0-1023" },
+                redirect: "follow",
+                signal: AbortSignal.timeout(8000),
+              });
+              out.rangeGetStatus = g.status;
+              out.contentType = g.headers.get("content-type") || out.contentType;
+              out.acceptRanges = g.headers.get("accept-ranges") || out.acceptRanges;
+              out.hasContentRange = Boolean(g.headers.get("content-range"));
+              const buf = await g.arrayBuffer();
+              out.bytesReceived = buf.byteLength;
+              out.publiclyReadable = (g.status === 200 || g.status === 206) && buf.byteLength > 0;
+            } catch {
+              out.rangeGetStatus = "network_error";
+            }
+            return out;
+          }
+
+          const bases = buildCandidateBases();
+          const results = [];
+          const bucketListChecks = [];
+
+          for (const b of bases) {
+            if (imageKey) {
+              results.push(await probeAnonymous("IMAGE", b.style, b.host, `${b.base}/${encodeKey(imageKey)}`));
+            }
+            if (videoKey) {
+              results.push(await probeAnonymous("VIDEO_MP4", b.style, b.host, `${b.base}/${encodeKey(videoKey)}`));
+            }
+            try {
+              const l = await fetch(`${b.base}/`, { method: "GET", redirect: "follow", signal: AbortSignal.timeout(6000) });
+              bucketListChecks.push({ style: b.style, host: b.host, listStatus: l.status, listingIsPrivate: l.status !== 200 });
+              await l.body?.cancel?.();
+            } catch {
+              bucketListChecks.push({ style: b.style, host: b.host, listStatus: "network_error", listingIsPrivate: null });
+            }
+          }
+
+          console.log(JSON.stringify({
+            check: "bgmcloud_05_anonymous_public_access",
+            foundImageSample: Boolean(imageKey),
+            foundVideoSample: Boolean(videoKey),
+            dbBucketMatchesEnvBucket: dbBucket ? dbBucket === rawBucket : null,
+            results,
+            bucketListChecks,
+          }, null, 2));
+          EOF

@@ -8,11 +8,14 @@ import { createApp, hashPassword, sha256Hex } from "../app.js";
 import { ensureRewardTicketSchema, type DbQueryFn } from "../db.js";
 import { createNeonFetchHandler } from "../neon-function.js";
 import {
+  buildPublicReadObjectUrl,
   clampPresignTtl,
   classifyMediaKind,
   createS3StorageService,
+  encodeObjectKeyPath,
   inferMediaMimeType,
   inferVideoMimeType,
+  isPublicReadEnabledForProject,
   STORAGE_REGION,
   StorageAccessError,
   StorageProjectId,
@@ -3203,6 +3206,210 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     assert.equal(summary.recoveryAttempts, 1);
     assert.equal(summary.recoverySuccesses, 1);
     assert.equal(summary.topErrors[0]?.errorCategory, "HTTP_403_EXPIRED");
+  });
+
+  it("serves stable unsigned public HTTPS URLs exclusively for bgmCloud-05 while keeping 01-04 private and bucket listing admin-only", async () => {
+    // 1. Only bgmCloud-05 allows public read; 01-04 always return false / null even if env overrides are set
+    for (const priv of ["bgmCloud-01", "bgmCloud-02", "bgmCloud-03", "bgmCloud-04"] as StorageProjectId[]) {
+      const idx = priv.slice(-2);
+      const env = {
+        [`BGMCLOUD_${idx}_ENDPOINT`]: "https://s3.ap-southeast-1.amazonaws.com",
+        [`BGMCLOUD_${idx}_PUBLIC_READ`]: "true",
+        [`BGMCLOUD_${idx}_PUBLIC_BASE_URL`]: "https://pub-should-not-apply.example",
+      };
+      assert.equal(isPublicReadEnabledForProject(priv, env), false);
+      assert.equal(buildPublicReadObjectUrl(priv, "telegram-archive", "archive/clip.mp4", env), null);
+    }
+
+    // 2. Explicit BGMCLOUD_05_PUBLIC_BASE_URL (e.g., R2 r2.dev or CDN) works with zero S3 credentials
+    assert.equal(
+      encodeObjectKeyPath("archive/folder/clip 01 (final).mp4"),
+      "archive/folder/clip%2001%20%28final%29.mp4"
+    );
+    const r2PublicUrl = buildPublicReadObjectUrl(
+      "bgmCloud-05",
+      "telegram-archive",
+      "archive/folder/clip 01 (final).mp4",
+      { BGMCLOUD_05_PUBLIC_BASE_URL: "https://pub-example.r2.dev/" }
+    );
+    assert.equal(r2PublicUrl, "https://pub-example.r2.dev/archive/folder/clip%2001%20%28final%29.mp4");
+    assert.equal(r2PublicUrl?.includes("X-Amz-"), false);
+
+    // 3. Path-style endpoint fallback (no explicit public base URL)
+    const pathStyleUrl = buildPublicReadObjectUrl(
+      "bgmCloud-05",
+      "telegram-archive",
+      "archive/photo 05.jpg",
+      { BGMCLOUD_05_ENDPOINT: "https://s3.ap-southeast-1.amazonaws.com/telegram-archive/" }
+    );
+    assert.equal(pathStyleUrl, "https://s3.ap-southeast-1.amazonaws.com/telegram-archive/archive/photo%2005.jpg");
+
+    // 4. Virtual-host endpoint fallback avoids double bucket prefix
+    const vhUrl = buildPublicReadObjectUrl(
+      "bgmCloud-05",
+      "telegram-archive",
+      "archive/video 05.mp4",
+      {
+        BGMCLOUD_05_ENDPOINT: "https://telegram-archive.s3.eu-central-1.amazonaws.com",
+        BGMCLOUD_05_BUCKET: "telegram-archive",
+      }
+    );
+    assert.equal(vhUrl, "https://telegram-archive.s3.eu-central-1.amazonaws.com/archive/video%2005.mp4");
+
+    // 5. Explicit opt-out disables public URL generation
+    assert.equal(
+      buildPublicReadObjectUrl("bgmCloud-05", "telegram-archive", "archive/video.mp4", {
+        BGMCLOUD_05_PUBLIC_READ: "false",
+        BGMCLOUD_05_PUBLIC_BASE_URL: "https://pub-example.r2.dev",
+      }),
+      null
+    );
+
+    // 6. API integration: bgmCloud-05 image & video return unsigned public URLs even when signed probe fails with SignatureDoesNotMatch
+    resetState(true);
+    videos.push(
+      {
+        id: "vid-05-mp4",
+        title: "Public Video 05",
+        storage_project: "bgmCloud-05",
+        bucket_name: "telegram-archive",
+        object_key: "archive/public clip 05.mp4",
+        duration_ms: 12000,
+        size_bytes: 409600,
+        width: 1080,
+        height: 1920,
+        visible: true,
+        available: true,
+        sha256: null,
+      },
+      {
+        id: "img-05-jpg",
+        title: "Public Image 05",
+        storage_project: "bgmCloud-05",
+        bucket_name: "telegram-archive",
+        object_key: "archive/public photo 05.jpg",
+        duration_ms: 0,
+        size_bytes: 51200,
+        width: 1080,
+        height: 1080,
+        visible: true,
+        available: true,
+        sha256: null,
+      }
+    );
+
+    const mixedStorage = createS3StorageService({
+      BGMCLOUD_01_ENDPOINT: "https://s3-01.kangleisana.test",
+      BGMCLOUD_01_ACCESS_KEY_ID: "KEY01",
+      BGMCLOUD_01_SECRET_ACCESS_KEY: "SECRET01",
+      BGMCLOUD_01_BUCKET: "telegram-archive",
+      BGMCLOUD_05_PUBLIC_BASE_URL: "https://pub-05.kangleisana.test",
+    });
+    const publicApp = createApp({
+      dbQuery: fakeQuery,
+      storage: {
+        ...mixedStorage,
+        async probeArchiveObject(project) {
+          if (project === "bgmCloud-05") {
+            throw new StorageAccessError(
+              "Storage request signature rejected for bgmCloud-05. Verify secret key, region, and endpoint.",
+              502,
+              "STORAGE_SIGNATURE_MISMATCH",
+              { stage: "head_object", project: "bgmCloud-05", httpStatus: 403, storageErrorCode: "SignatureDoesNotMatch", clockSkewMs: null, bucketMismatch: false }
+            );
+          }
+          return {
+            project,
+            bucket: "telegram-archive",
+            key: "archive/crimson-horizon.mp4",
+            sizeBytes: 1024000,
+            contentType: "video/mp4",
+            lastModifiedEpochMs: Date.now(),
+            etag: '"e1"',
+          };
+        },
+        async headArchiveObject(project, bucketName, objectKey) {
+          return { project, bucket: bucketName, key: objectKey, sizeBytes: 1024000, contentType: "video/mp4", lastModifiedEpochMs: Date.now(), etag: '"e1"' };
+        },
+      },
+      env: {
+        NEON_DATABASE_URL: `postgresql://user:${dummyEnvSecret}@ep-test.ap-southeast-1.aws.neon.tech/neondb?sslmode=require`,
+        BGMCLOUD_API_SECRET: dummyEnvSecret,
+        AUTH_SESSION_SECRET: dummyEnvSecret,
+        ADMIN_BOOTSTRAP_CODE: bootstrapCode,
+      },
+    });
+    const pubServer = http.createServer(publicApp);
+    await new Promise<void>((resolve) => pubServer.listen(0, "127.0.0.1", resolve));
+    const pubAddr = pubServer.address();
+    assert(pubAddr && typeof pubAddr === "object");
+    const pubBase = `http://127.0.0.1:${pubAddr.port}`;
+
+    try {
+      const loginRes = await fetch(`${pubBase}/v1/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ identifier: "viewer", password: secretUserPassword }),
+      });
+      assert.equal(loginRes.status, 200);
+      const viewer = (await loginRes.json()) as { accessToken: string };
+
+      const mp4Res = await fetch(`${pubBase}/v1/videos/vid-05-mp4/stream-url`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${viewer.accessToken}` },
+      });
+      assert.equal(mp4Res.status, 200);
+      const mp4Json = (await mp4Res.json()) as { signedUrl: string; publicUrl: string; isPublicUrl: boolean; contentType: string; mediaKind: string; storageProject: string };
+      assert.equal(mp4Json.isPublicUrl, true);
+      assert.equal(mp4Json.publicUrl, "https://pub-05.kangleisana.test/archive/public%20clip%2005.mp4");
+      assert.equal(mp4Json.signedUrl, mp4Json.publicUrl);
+      assert.equal(mp4Json.signedUrl.includes("X-Amz-"), false);
+      assert.equal(mp4Json.contentType, "video/mp4");
+      assert.equal(mp4Json.mediaKind, "VIDEO");
+      assert.equal(mp4Json.storageProject, "");
+
+      const imgRes = await fetch(`${pubBase}/v1/videos/img-05-jpg/stream-url`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${viewer.accessToken}` },
+      });
+      assert.equal(imgRes.status, 200);
+      const imgJson = (await imgRes.json()) as { signedUrl: string; publicUrl: string; isPublicUrl: boolean; contentType: string; mediaKind: string };
+      assert.equal(imgJson.isPublicUrl, true);
+      assert.equal(imgJson.publicUrl, "https://pub-05.kangleisana.test/archive/public%20photo%2005.jpg");
+      assert.equal(imgJson.contentType, "image/jpeg");
+      assert.equal(imgJson.mediaKind, "IMAGE");
+
+      const offlineRes = await fetch(`${pubBase}/v1/videos/vid-05-mp4/offline-authorize`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${viewer.accessToken}` },
+        body: JSON.stringify({}),
+      });
+      assert.equal(offlineRes.status, 200);
+      const offlineJson = (await offlineRes.json()) as { signedDownloadUrl: string; publicUrl: string; isPublicUrl: boolean };
+      assert.equal(offlineJson.isPublicUrl, true);
+      assert.equal(offlineJson.signedDownloadUrl, "https://pub-05.kangleisana.test/archive/public%20clip%2005.mp4");
+      assert.equal(offlineJson.signedDownloadUrl.includes("X-Amz-"), false);
+
+      // bgmCloud-01 remains strictly signed/private
+      const privRes = await fetch(`${pubBase}/v1/videos/vid-01/stream-url`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${viewer.accessToken}` },
+      });
+      assert.equal(privRes.status, 200);
+      const privJson = (await privRes.json()) as { signedUrl: string; isPublicUrl?: boolean };
+      assert.equal(Boolean(privJson.isPublicUrl), false);
+      assert.match(privJson.signedUrl, /X-Amz-Algorithm=AWS4-HMAC-SHA256/);
+
+      // Bucket listing remains strictly private (non-admin gets 403, unauthenticated gets 401)
+      const listNoAuth = await fetch(`${pubBase}/v1/admin/storage/bgmCloud-05/objects`);
+      assert.equal(listNoAuth.status, 401);
+      const listUser = await fetch(`${pubBase}/v1/admin/storage/bgmCloud-05/objects`, {
+        headers: { Authorization: `Bearer ${viewer.accessToken}` },
+      });
+      assert.equal(listUser.status, 403);
+    } finally {
+      await new Promise<void>((resolve, reject) => pubServer.close((e) => (e ? reject(e) : resolve())));
+    }
   });
 });
 

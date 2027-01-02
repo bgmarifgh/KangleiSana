@@ -62,6 +62,8 @@ export default defineConfig({
         BGMCLOUD_03_SESSION_TOKEN: { value: process.env.BGMCLOUD_03_SESSION_TOKEN, required: false },
         BGMCLOUD_04_SESSION_TOKEN: { value: process.env.BGMCLOUD_04_SESSION_TOKEN, required: false },
         BGMCLOUD_05_SESSION_TOKEN: { value: process.env.BGMCLOUD_05_SESSION_TOKEN, required: false },
+        BGMCLOUD_05_PUBLIC_READ: { value: process.env.BGMCLOUD_05_PUBLIC_READ, required: false },
+        BGMCLOUD_05_PUBLIC_BASE_URL: { value: process.env.BGMCLOUD_05_PUBLIC_BASE_URL, required: false },
         STREAM_URL_TTL_SECONDS: { value: process.env.STREAM_URL_TTL_SECONDS, required: false },
         DOWNLOAD_URL_TTL_SECONDS: { value: process.env.DOWNLOAD_URL_TTL_SECONDS, required: false },
         CORS_ALLOWED_ORIGIN: { value: process.env.CORS_ALLOWED_ORIGIN, required: false },

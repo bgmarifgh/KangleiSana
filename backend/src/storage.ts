@@ -45,6 +45,7 @@ export interface StorageProjectStatus {
   region: string;
   forcePathStyle: boolean;
   accessMode: "READ_ONLY";
+  publicReadEnabled?: boolean;
 }
 
 export interface ArchiveObjectSummary {
@@ -132,6 +133,11 @@ export interface StorageService {
     bucketName: string,
     objectKey: string
   ): Promise<ArchiveObjectHead>;
+  getPublicReadObjectUrl?(
+    project: StorageProjectId,
+    bucketName: string,
+    objectKey: string
+  ): string | null;
 }
 
 const PROJECTS: ReadonlyArray<{ id: StorageProjectId; envPrefix: string }> = [
@@ -141,6 +147,10 @@ const PROJECTS: ReadonlyArray<{ id: StorageProjectId; envPrefix: string }> = [
   { id: "bgmCloud-04", envPrefix: "BGMCLOUD_04" },
   { id: "bgmCloud-05", envPrefix: "BGMCLOUD_05" },
 ];
+
+const PUBLIC_READ_PROJECTS: ReadonlySet<StorageProjectId> = new Set<StorageProjectId>([
+  "bgmCloud-05",
+]);
 
 export function isValidStorageProjectId(value: string): value is StorageProjectId {
   return (STORAGE_PROJECT_IDS as readonly string[]).includes(value);
@@ -162,6 +172,97 @@ export function validateObjectKey(key: string): string {
     throw new Error("Invalid archive object key");
   }
   return trimmed;
+}
+
+/**
+ * RFC-3986 path-segment encoder so spaces, parentheses, and special characters
+ * produce stable public URLs accepted by browsers, ExoPlayer, Google Colab, and Telegram.
+ */
+export function encodeObjectKeyPath(objectKey: string): string {
+  const safeKey = validateObjectKey(objectKey);
+  return safeKey
+    .split("/")
+    .map((segment) =>
+      encodeURIComponent(segment).replace(
+        /[!'()*]/g,
+        (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+      )
+    )
+    .join("/");
+}
+
+/**
+ * Returns true strictly for explicitly authorized public-read storage projects (bgmCloud-05).
+ * Never enables public read for bgmCloud-01 through bgmCloud-04.
+ */
+export function isPublicReadEnabledForProject(
+  project: StorageProjectId,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  if (!PUBLIC_READ_PROJECTS.has(project)) {
+    return false;
+  }
+  const meta = PROJECTS.find((p) => p.id === project);
+  if (!meta) return false;
+  const override = parseOptionalBooleanEnv(env[`${meta.envPrefix}_PUBLIC_READ`]);
+  // Default true for explicitly authorized bgmCloud-05; allow explicit false opt-out.
+  return override !== false;
+}
+
+/**
+ * Builds a stable, unsigned public HTTPS GET URL for an authorized public-read project
+ * (bgmCloud-05 only). Prefers BGMCLOUD_05_PUBLIC_BASE_URL (e.g. R2 r2.dev/custom domain or
+ * Supabase public URL) and falls back to the normalized S3 endpoint + bucket + key.
+ * Returns null for private projects (bgmCloud-01..04) or when public read cannot be built safely.
+ */
+export function buildPublicReadObjectUrl(
+  project: StorageProjectId,
+  bucketName: string,
+  objectKey: string,
+  env: NodeJS.ProcessEnv = process.env
+): string | null {
+  if (!isPublicReadEnabledForProject(project, env)) {
+    return null;
+  }
+  const meta = PROJECTS.find((p) => p.id === project);
+  if (!meta) return null;
+
+  const encodedKey = encodeObjectKeyPath(objectKey);
+  const explicitBaseRaw = sanitizeEnvSecret(env[`${meta.envPrefix}_PUBLIC_BASE_URL`]);
+  if (explicitBaseRaw) {
+    const cleanBase = validateStorageEndpoint(explicitBaseRaw);
+    return `${cleanBase}/${encodedKey}`;
+  }
+
+  const endpointRaw = sanitizeEnvSecret(env[`${meta.envPrefix}_ENDPOINT`]);
+  if (!endpointRaw) return null;
+
+  const bucket =
+    bucketName.trim() ||
+    sanitizeEnvSecret(env[`${meta.envPrefix}_BUCKET`]) ||
+    DEFAULT_ARCHIVE_BUCKET;
+  const cleanBucket = bucket.replace(/^\/+|\/+$/g, "");
+  if (!cleanBucket) return null;
+
+  const normalizedEndpoint = validateStorageEndpoint(endpointRaw, cleanBucket);
+  const { forcePathStyle } = resolveForcePathStyle(meta.envPrefix, endpointRaw, cleanBucket, env);
+  const encodedBucket = encodeURIComponent(cleanBucket);
+
+  if (forcePathStyle) {
+    return `${normalizedEndpoint}/${encodedBucket}/${encodedKey}`;
+  }
+
+  const parsed = new URL(normalizedEndpoint);
+  const lowerHost = parsed.hostname.toLowerCase();
+  const lowerBucket = cleanBucket.toLowerCase();
+  if (!lowerHost.startsWith(`${lowerBucket}.`)) {
+    parsed.hostname = `${cleanBucket}.${parsed.hostname}`;
+  }
+  const pathSuffix = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = `${pathSuffix}/${encodedKey}`;
+  parsed.search = "";
+  parsed.hash = "";
+  return parsed.toString();
 }
 
 function sanitizeEnvSecret(raw: string | undefined): string {
@@ -1069,6 +1170,7 @@ export function createS3StorageService(
             region: cached.cfg.region,
             forcePathStyle: cached.cfg.forcePathStyle,
             accessMode: "READ_ONLY",
+            ...(isPublicReadEnabledForProject(id, env) ? { publicReadEnabled: true } : {}),
           };
         }
         let configured = false;
@@ -1094,8 +1196,17 @@ export function createS3StorageService(
           region,
           forcePathStyle,
           accessMode: "READ_ONLY",
+          ...(isPublicReadEnabledForProject(id, env) ? { publicReadEnabled: true } : {}),
         };
       });
+    },
+
+    getPublicReadObjectUrl(
+      project: StorageProjectId,
+      bucketName: string,
+      objectKey: string
+    ): string | null {
+      return buildPublicReadObjectUrl(project, bucketName, objectKey, env);
     },
 
     async createReadOnlySignedGetUrl(

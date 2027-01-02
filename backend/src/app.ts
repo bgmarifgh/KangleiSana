@@ -1325,6 +1325,44 @@ export function createApp(deps: AppDependencies = {}): Express {
     const objectKey = String(video.object_key ?? "");
 
     try {
+      const publicUrl =
+        typeof storage.getPublicReadObjectUrl === "function"
+          ? storage.getPublicReadObjectUrl(project, dbBucket, objectKey)
+          : null;
+      if (publicUrl) {
+        const contentType = inferMediaMimeType(objectKey, null);
+        const mediaKind = classifyMediaKind(objectKey, contentType);
+        const nowMs = Date.now();
+        const publicExpiryMs = nowMs + 365 * 24 * 3600 * 1000;
+        console.info(
+          JSON.stringify({
+            event: "stream_url_issued",
+            stage: "public_read",
+            project,
+            videoId,
+            httpStatus: 200,
+            storageErrorCode: null,
+            clockSkewAdjusted: false,
+            bucketFallbackUsed: false,
+            isPublicUrl: true,
+          })
+        );
+        const isAdmin = req.auth!.role === "ADMIN";
+        res.json({
+          videoId: String(video.id),
+          signedUrl: publicUrl,
+          publicUrl,
+          isPublicUrl: true,
+          storageProject: isAdmin ? project : "",
+          expiresAtEpochMs: publicExpiryMs,
+          serverTimeEpochMs: nowMs,
+          contentType,
+          mediaKind,
+          sizeBytes: null,
+        });
+        return;
+      }
+
       let resolvedBucket = dbBucket;
       let headContentType: string | null = null;
       let headSizeBytes: number | null = null;
@@ -1559,6 +1597,29 @@ export function createApp(deps: AppDependencies = {}): Express {
     const objectKey = String(video.object_key ?? "");
 
     try {
+      const publicUrl =
+        typeof storage.getPublicReadObjectUrl === "function"
+          ? storage.getPublicReadObjectUrl(project, dbBucket, objectKey)
+          : null;
+      if (publicUrl) {
+        const expiresAt = new Date(Date.now() + controls.offlineSaveExpiryHours * 3600 * 1000);
+        await dbQuery(
+          `INSERT INTO ks_offline_authorizations (id, user_id, video_id, expires_at)
+           VALUES ($1, $2, $3, $4)`,
+          [crypto.randomUUID(), req.auth!.userId, video.id, expiresAt]
+        );
+        const isAdmin = req.auth!.role === "ADMIN";
+        res.json({
+          videoId: String(video.id),
+          signedDownloadUrl: publicUrl,
+          publicUrl,
+          isPublicUrl: true,
+          expiresAtEpochMs: expiresAt.getTime(),
+          storageProject: isAdmin ? project : "",
+        });
+        return;
+      }
+
       let resolvedBucket = dbBucket;
       if (typeof storage.probeArchiveObject === "function") {
         const probe = await storage.probeArchiveObject(project, dbBucket, objectKey);
