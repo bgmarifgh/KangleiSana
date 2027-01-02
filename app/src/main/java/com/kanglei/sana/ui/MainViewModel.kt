@@ -145,16 +145,20 @@ data class MainUiState(
     val adminVersionPolicy: AdminVersionPolicyResponse? = null,
     val adminStreamingAnalytics: StreamingAnalyticsSummaryDto? = null,
     val versionActionStatus: String? = null,
-    val versionActionError: String? = null
+    val versionActionError: String? = null,
+    val thumbnailPrefetchDone: Int = 0,
+    val thumbnailPrefetchTotal: Int = 0
 ) {
     val resolvedOwnerContactDestination: String?
         get() = publicConfig?.ownerContactDestination?.takeIf { it.isNotBlank() }
 }
 
 object TicketBalanceFormatter {
+    const val FREE_TICKET_MINUTES_PER_AD = 5
+
     fun availableMinutes(summary: TicketSummaryDto): Int =
         if (summary.available > 0 && summary.availableMinutes > 0) summary.availableMinutes
-        else summary.available.coerceAtLeast(0)
+        else summary.available.coerceAtLeast(0) * FREE_TICKET_MINUTES_PER_AD
 
     fun redeemActionLabel(summary: TicketSummaryDto): String {
         val count = summary.available.coerceAtLeast(0)
@@ -182,6 +186,8 @@ class MainViewModel(
     private val snapshotMutex = Mutex()
     private val pendingSnapshot = AtomicReference<SavedPlaybackState?>(null)
     private var tempTimerJob: Job? = null
+    private var catalogAutoLoadJob: Job? = null
+    private var thumbnailPrefetchJob: Job? = null
     @Volatile
     private var activeTempDeadline: TempAccessDeadline? = null
 
@@ -686,6 +692,8 @@ class MainViewModel(
                     summary = "ISSUED_1_TICKET (saved=$available)",
                     errorCode = null
                 )
+                val earnedMins = res.data.issuedTicket.rewardMinutes
+                    .takeIf { it > 0 } ?: TicketBalanceFormatter.FREE_TICKET_MINUTES_PER_AD
                 _uiState.update {
                     it.copy(
                         freeAccessLoading = false,
@@ -695,7 +703,7 @@ class MainViewModel(
                         ticketHistory = res.data.tickets,
                         freeAccessError = null,
                         freeAccessDiagnostic = null,
-                        freeAccessStatus = "1 ticket earned (1 minute). Saved Tickets: $available"
+                        freeAccessStatus = "1 ticket earned ($earnedMins ${if (earnedMins == 1) "minute" else "minutes"}). Saved Tickets: $available"
                     )
                 }
             }
@@ -1174,6 +1182,10 @@ class MainViewModel(
             persistSnapshotAsync(snapshot)
         }
         stopTempAccessCountdown()
+        catalogAutoLoadJob?.cancel()
+        catalogAutoLoadJob = null
+        thumbnailPrefetchJob?.cancel()
+        thumbnailPrefetchJob = null
         // Always drop UI session & active player immediately so return frame is AuthScreen
         _uiState.update {
             it.copy(
@@ -1316,6 +1328,10 @@ class MainViewModel(
     fun signOut() {
         viewModelScope.launch {
             stopTempAccessCountdown()
+            catalogAutoLoadJob?.cancel()
+            catalogAutoLoadJob = null
+            thumbnailPrefetchJob?.cancel()
+            thumbnailPrefetchJob = null
             clearLivePlaybackVideo()
             cachedRestoreState = null
             playbackStateStore?.clear()
@@ -1502,6 +1518,10 @@ class MainViewModel(
     }
 
     private suspend fun refreshCatalogSuspend(preserveBanner: Boolean = false) {
+        catalogAutoLoadJob?.cancel()
+        catalogAutoLoadJob = null
+        thumbnailPrefetchJob?.cancel()
+        thumbnailPrefetchJob = null
         _uiState.update {
             it.copy(
                 catalogLoading = true,
@@ -1510,20 +1530,27 @@ class MainViewModel(
                 statusBanner = if (preserveBanner) it.statusBanner else null
             )
         }
+        val initialQuery = _uiState.value.searchQuery
+        val initialBucket = _uiState.value.selectedBucket
         when (val res = repository.refreshCatalog(
-            query = _uiState.value.searchQuery,
-            bucket = _uiState.value.selectedBucket,
+            query = initialQuery,
+            bucket = initialBucket,
             page = 1,
             pageSize = CATALOG_PAGE_SIZE
         )) {
             is RepoResult.Success -> {
+                val hasMore = res.data >= CATALOG_PAGE_SIZE
                 _uiState.update {
                     it.copy(
                         catalogLoading = false,
                         catalogPage = 1,
-                        catalogHasMore = res.data >= CATALOG_PAGE_SIZE,
+                        catalogHasMore = hasMore,
                         statusBanner = if (preserveBanner) it.statusBanner else null
                     )
+                }
+                startThumbnailPrefetchForCatalog()
+                if (hasMore) {
+                    launchLoadAllRemainingCatalogPages(query = initialQuery, bucket = initialBucket)
                 }
             }
             is RepoResult.Failure -> {
@@ -1539,10 +1566,138 @@ class MainViewModel(
     }
 
     /**
+     * Automatically loads all remaining catalogue pages in the background so users always see
+     * the full library without having to hit the bottom of page 1 manually.
+     */
+    private fun launchLoadAllRemainingCatalogPages(query: String, bucket: String?) {
+        if (!repository.isBackendConfigured) return
+        catalogAutoLoadJob?.cancel()
+        catalogAutoLoadJob = viewModelScope.launch {
+            var nextPage = 2
+            while (nextPage <= 50) {
+                val snapshot = _uiState.value
+                if (snapshot.session == null) break
+                if (snapshot.searchQuery != query || snapshot.selectedBucket != bucket) break
+                if (!snapshot.catalogHasMore) break
+                _uiState.update { it.copy(catalogLoadingMore = true) }
+                when (val res = repository.refreshCatalog(
+                    query = query,
+                    bucket = bucket,
+                    page = nextPage,
+                    pageSize = CATALOG_PAGE_SIZE
+                )) {
+                    is RepoResult.Success -> {
+                        val hasMore = res.data >= CATALOG_PAGE_SIZE
+                        _uiState.update {
+                            it.copy(
+                                catalogLoadingMore = false,
+                                catalogPage = nextPage,
+                                catalogHasMore = hasMore
+                            )
+                        }
+                        if (!hasMore || res.data == 0) break
+                        nextPage++
+                    }
+                    is RepoResult.Failure -> {
+                        when {
+                            handleFailureVersionBlock(res) -> Unit
+                            res.requiresReauth -> lockForReauthentication(reason = res.message)
+                            else -> _uiState.update { it.copy(catalogLoadingMore = false) }
+                        }
+                        break
+                    }
+                }
+            }
+            _uiState.update { it.copy(catalogLoadingMore = false) }
+            startThumbnailPrefetchForCatalog()
+        }
+    }
+
+    /**
+     * Immediately warms preview thumbnails for the loaded catalogue on Home open using
+     * compact low-data sizing and silent signed-URL lookup so failures never spam banners.
+     */
+    fun startThumbnailPrefetchForCatalog() {
+        val loader = mediaThumbnailLoader ?: return
+        val session = _uiState.value.session ?: return
+        if (!repository.isBackendConfigured) return
+        thumbnailPrefetchJob?.cancel()
+        thumbnailPrefetchJob = viewModelScope.launch(Dispatchers.IO) {
+            val items = runCatching {
+                repository.observeCatalog(
+                    bucket = _uiState.value.selectedBucket,
+                    query = _uiState.value.searchQuery
+                ).first()
+            }.getOrDefault(emptyList())
+                .filter { it.available && (session.isAdmin || it.visible) }
+
+            if (items.isEmpty()) {
+                _uiState.update { it.copy(thumbnailPrefetchDone = 0, thumbnailPrefetchTotal = 0) }
+                return@launch
+            }
+            val total = items.size
+            var done = 0
+            _uiState.update { it.copy(thumbnailPrefetchDone = 0, thumbnailPrefetchTotal = total) }
+            for (item in items) {
+                if (_uiState.value.session == null) break
+                val isImg = isImageItem(item)
+                if (!isImg && loader.getCachedVideoFrameFile(item.id) != null) {
+                    done++
+                    if (done % 10 == 0 || done == total) {
+                        _uiState.update { it.copy(thumbnailPrefetchDone = done, thumbnailPrefetchTotal = total) }
+                    }
+                    continue
+                }
+                val ticket = resolveStreamTicket(
+                    videoId = item.id,
+                    forceRefresh = false,
+                    suppressErrorBanner = true
+                )
+                if (ticket != null && ticket.signedUrl.isNotBlank()) {
+                    if (isImg) {
+                        loader.prefetchImageThumbnail(
+                            url = ticket.signedUrl,
+                            lowDataMode = true
+                        )
+                    } else {
+                        val file = loader.loadOrExtractVideoFrame(
+                            videoId = item.id,
+                            signedUrl = ticket.signedUrl,
+                            lowDataMode = true
+                        )
+                        if (file == null) {
+                            val fresh = resolveStreamTicket(
+                                videoId = item.id,
+                                forceRefresh = true,
+                                suppressErrorBanner = true
+                            )
+                            if (fresh != null && fresh.signedUrl.isNotBlank() && fresh.signedUrl != ticket.signedUrl) {
+                                loader.loadOrExtractVideoFrame(
+                                    videoId = item.id,
+                                    signedUrl = fresh.signedUrl,
+                                    lowDataMode = true
+                                )
+                            }
+                        }
+                    }
+                }
+                done++
+                if (done % 4 == 0 || done == total) {
+                    _uiState.update { it.copy(thumbnailPrefetchDone = done, thumbnailPrefetchTotal = total) }
+                }
+            }
+        }
+    }
+
+    /**
      * Resolves a fresh or non-expired presigned stream ticket (url + optional MIME type hint).
      * Never reuses an expired presigned URL; pass forceRefresh = true after playback errors/retry.
      */
-    suspend fun resolveStreamTicket(videoId: String, forceRefresh: Boolean = false): StreamUrlTicket? {
+    suspend fun resolveStreamTicket(
+        videoId: String,
+        forceRefresh: Boolean = false,
+        suppressErrorBanner: Boolean = false
+    ): StreamUrlTicket? {
         if (!forceRefresh) {
             val cached = _uiState.value.streamUrlCache[videoId]
             if (cached != null && cached.isUsable()) return cached
@@ -1556,7 +1711,8 @@ class MainViewModel(
                 when {
                     handleFailureVersionBlock(res) -> Unit
                     res.requiresReauth -> lockForReauthentication(reason = res.message)
-                    else -> _uiState.update { it.copy(statusBanner = res.message) }
+                    !suppressErrorBanner -> _uiState.update { it.copy(statusBanner = res.message) }
+                    else -> Unit
                 }
                 null
             }
@@ -1878,7 +2034,7 @@ class MainViewModel(
     }
 
     companion object {
-        const val CATALOG_PAGE_SIZE = 100
+        const val CATALOG_PAGE_SIZE = 200
     }
 
     class Factory(

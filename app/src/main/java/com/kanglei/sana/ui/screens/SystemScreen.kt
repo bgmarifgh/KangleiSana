@@ -346,7 +346,11 @@ fun SystemScreen(
                         tint = CrimsonDeep
                     )
                     Text(
-                        text = stringResource(R.string.security_flag_active),
+                        text = if (flagSecureActive) {
+                            stringResource(R.string.security_flag_active)
+                        } else {
+                            "SCREENSHOTS ALLOWED (ADMIN)"
+                        },
                         style = MaterialTheme.typography.labelLarge
                     )
                 }
@@ -355,7 +359,11 @@ fun SystemScreen(
                     filled = flagSecureActive
                 )
                 Text(
-                    text = stringResource(R.string.security_flag_disclaimer),
+                    text = if (flagSecureActive) {
+                        stringResource(R.string.security_flag_disclaimer)
+                    } else {
+                        "Screenshot protection is disabled during your authenticated Admin session. Non-admin users remain blocked by FLAG_SECURE."
+                    },
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Text(

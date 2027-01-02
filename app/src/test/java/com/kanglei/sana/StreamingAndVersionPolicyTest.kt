@@ -140,9 +140,9 @@ class StreamingAndVersionPolicyTest {
         val now = 1_000_000L
         assertFalse(ThumbnailRetryPolicy.shouldSkip(0, now, now))
         assertTrue(ThumbnailRetryPolicy.shouldSkip(1, now, now + 5_000L))
-        assertFalse(ThumbnailRetryPolicy.shouldSkip(1, now, now + 65_000L))
-        assertTrue(ThumbnailRetryPolicy.shouldSkip(2, now, now + 65_000L))
-        assertFalse(ThumbnailRetryPolicy.shouldSkip(2, now, now + 11 * 60_000L))
+        assertFalse(ThumbnailRetryPolicy.shouldSkip(1, now, now + 16_000L))
+        assertTrue(ThumbnailRetryPolicy.shouldSkip(3, now, now + 65_000L))
+        assertFalse(ThumbnailRetryPolicy.shouldSkip(3, now, now + 125_000L))
     }
 
     @Test
@@ -229,6 +229,7 @@ class StreamingAndVersionPolicyTest {
             homePreferencesStore = HomePreferencesStore(context)
         )
         try {
+            awaitUntil { vm.uiState.value.bootChecked }
             assertNull(vm.uiState.value.versionBlock)
 
             // Backend outage fails safely (does not block users)

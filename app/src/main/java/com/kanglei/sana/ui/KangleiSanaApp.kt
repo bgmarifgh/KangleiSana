@@ -208,52 +208,60 @@ fun KangleiSanaApp(
         ) {
             Box(modifier = Modifier.weight(1f)) {
                 when (state.currentRoute) {
-                    AppRoute.HOME -> HomeScreen(
-                        catalog = catalog,
-                        watchedIds = watchedIds,
-                        savedIds = savedIds,
-                        savingProgress = state.savingProgress,
-                        controls = controls,
-                        adsManager = container.unityAdsManager,
-                        isAdmin = session.isAdmin,
-                        layoutMode = state.homeLayoutMode,
-                        searchQuery = state.searchQuery,
-                        selectedBucket = state.selectedBucket,
-                        shuffleMode = state.shuffleMode,
-                        initialScrollIndex = state.catalogScrollIndex,
-                        initialScrollOffsetPx = state.catalogScrollOffsetPx,
-                        loading = state.catalogLoading,
-                        loadingMore = state.catalogLoadingMore,
-                        hasMore = state.catalogHasMore,
-                        statusBanner = state.statusBanner,
-                        backendConfigured = viewModel.repository.isBackendConfigured,
-                        onLayoutModeChange = viewModel::setHomeLayoutMode,
-                        onSearchChange = viewModel::setSearchQuery,
-                        onBucketChange = viewModel::setBucketFilter,
-                        onToggleShuffle = viewModel::toggleShuffle,
-                        onScrollPositionChanged = viewModel::updateCatalogScrollPosition,
-                        onLoadMore = viewModel::loadMoreCatalog,
-                        onRefresh = viewModel::refreshCatalog,
-                        onOpenFeedAt = viewModel::openFeedAt,
-                        onOpenMediaItem = { item -> viewModel.openMediaItem(item, catalog) },
-                        isImageItem = viewModel::isImageItem,
-                        thumbnailLoader = container.mediaThumbnailLoader,
-                        resolveStreamTicket = viewModel::resolveStreamTicket,
-                        savedTicketsCount = state.ticketSummary.available,
-                        isTemporarySession = state.isTemporarySession,
-                        tempAccessRemainingMs = state.tempAccessRemainingMs,
-                        canCreateAccount = state.canCreateAccount,
-                        newlyIssuedSecretKey = state.newlyIssuedSecretKey,
-                        onDismissSecretKey = viewModel::dismissNewlyIssuedSecretKey,
-                        onOpenCreateAccount = {
-                            viewModel.clearRegistrationFeedback()
-                            viewModel.navigateTo(AppRoute.REGISTER)
-                        },
-                        onOpenTickets = { viewModel.navigateTo(AppRoute.TICKETS) },
-                        lowDataMode = state.lowDataMode,
-                        onSaveVideo = viewModel::saveVideoExplicitly,
-                        onDismissBanner = viewModel::dismissBanner
-                    )
+                    AppRoute.HOME -> {
+                        val thumbVersion by container.mediaThumbnailLoader.thumbnailVersion.collectAsStateWithLifecycle()
+                        HomeScreen(
+                            catalog = catalog,
+                            watchedIds = watchedIds,
+                            savedIds = savedIds,
+                            savingProgress = state.savingProgress,
+                            controls = controls,
+                            adsManager = container.unityAdsManager,
+                            isAdmin = session.isAdmin,
+                            layoutMode = state.homeLayoutMode,
+                            searchQuery = state.searchQuery,
+                            selectedBucket = state.selectedBucket,
+                            shuffleMode = state.shuffleMode,
+                            initialScrollIndex = state.catalogScrollIndex,
+                            initialScrollOffsetPx = state.catalogScrollOffsetPx,
+                            loading = state.catalogLoading,
+                            loadingMore = state.catalogLoadingMore,
+                            hasMore = state.catalogHasMore,
+                            statusBanner = state.statusBanner,
+                            backendConfigured = viewModel.repository.isBackendConfigured,
+                            onLayoutModeChange = viewModel::setHomeLayoutMode,
+                            onSearchChange = viewModel::setSearchQuery,
+                            onBucketChange = viewModel::setBucketFilter,
+                            onToggleShuffle = viewModel::toggleShuffle,
+                            onScrollPositionChanged = viewModel::updateCatalogScrollPosition,
+                            onLoadMore = viewModel::loadMoreCatalog,
+                            onRefresh = viewModel::refreshCatalog,
+                            onOpenFeedAt = viewModel::openFeedAt,
+                            onOpenMediaItem = { item -> viewModel.openMediaItem(item, catalog) },
+                            isImageItem = viewModel::isImageItem,
+                            thumbnailLoader = container.mediaThumbnailLoader,
+                            thumbnailVersion = thumbVersion,
+                            thumbnailPrefetchDone = state.thumbnailPrefetchDone,
+                            thumbnailPrefetchTotal = state.thumbnailPrefetchTotal,
+                            resolveStreamTicket = { id, forceRefresh ->
+                                viewModel.resolveStreamTicket(id, forceRefresh, suppressErrorBanner = true)
+                            },
+                            savedTicketsCount = state.ticketSummary.available,
+                            isTemporarySession = state.isTemporarySession,
+                            tempAccessRemainingMs = state.tempAccessRemainingMs,
+                            canCreateAccount = state.canCreateAccount,
+                            newlyIssuedSecretKey = state.newlyIssuedSecretKey,
+                            onDismissSecretKey = viewModel::dismissNewlyIssuedSecretKey,
+                            onOpenCreateAccount = {
+                                viewModel.clearRegistrationFeedback()
+                                viewModel.navigateTo(AppRoute.REGISTER)
+                            },
+                            onOpenTickets = { viewModel.navigateTo(AppRoute.TICKETS) },
+                            lowDataMode = state.lowDataMode,
+                            onSaveVideo = viewModel::saveVideoExplicitly,
+                            onDismissBanner = viewModel::dismissBanner
+                        )
+                    }
                     AppRoute.HISTORY -> HistoryScreen(
                         entries = watchedHistory,
                         isAdmin = session.isAdmin,

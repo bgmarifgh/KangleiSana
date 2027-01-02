@@ -102,13 +102,15 @@ function parseAllowedOrigins(raw: string | undefined): Set<string> {
   );
 }
 
+const FREE_TICKET_REWARD_MINUTES = 5;
+
 const FREE_ACCESS_PACKAGES: Record<
   "PACK_1" | "PACK_5" | "PACK_30",
   { id: "PACK_1" | "PACK_5" | "PACK_30"; requiredAds: number; rewardMinutes: number; label: string }
 > = {
-  PACK_1: { id: "PACK_1", requiredAds: 1, rewardMinutes: 1, label: "1 ad = 1 minute" },
-  PACK_5: { id: "PACK_5", requiredAds: 5, rewardMinutes: 5, label: "5 ads = 5 minutes" },
-  PACK_30: { id: "PACK_30", requiredAds: 30, rewardMinutes: 30, label: "30 ads = 30 minutes" },
+  PACK_1: { id: "PACK_1", requiredAds: 1, rewardMinutes: FREE_TICKET_REWARD_MINUTES, label: "1 ad = 5 minutes" },
+  PACK_5: { id: "PACK_5", requiredAds: 5, rewardMinutes: 5 * FREE_TICKET_REWARD_MINUTES, label: "5 ads = 25 minutes" },
+  PACK_30: { id: "PACK_30", requiredAds: 30, rewardMinutes: 30 * FREE_TICKET_REWARD_MINUTES, label: "30 ads = 150 minutes" },
 };
 
 const TICKET_UNUSED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1221,7 +1223,7 @@ export function createApp(deps: AppDependencies = {}): Express {
       typeof req.query.pageSize === "string" ? req.query.pageSize : undefined,
       50,
       1,
-      200
+      250
     );
     const offset = (page - 1) * pageSize;
 
@@ -2156,8 +2158,8 @@ export function createApp(deps: AppDependencies = {}): Express {
         await txQuery(
           `INSERT INTO ks_ticket_batches
              (id, user_id, device_id_hash, package_id, required_ads, completed_ads, reward_minutes, status)
-           VALUES ($1, NULL, $2, 'PACK_1', 1, 1, 1, 'COMPLETED')`,
-          [batchId, sha256Hex("unity_s2s_webhook")]
+           VALUES ($1, NULL, $2, 'PACK_1', 1, 1, $3, 'COMPLETED')`,
+          [batchId, sha256Hex("unity_s2s_webhook"), FREE_TICKET_REWARD_MINUTES]
         );
         stage = "tx_insert_completion";
         await txQuery(
@@ -2183,7 +2185,7 @@ export function createApp(deps: AppDependencies = {}): Express {
     }
   });
 
-  // Dynamic FREE access: 1 completed rewarded ad = 1 ticket (1 minute). Zero fixed packages required.
+  // Dynamic FREE access: 1 completed rewarded ad = 1 ticket (5 minutes). Zero fixed packages required.
   app.post("/v1/free-access/tickets/earn", async (req, res) => {
     let stage = "auth";
     try {
@@ -2304,8 +2306,8 @@ export function createApp(deps: AppDependencies = {}): Express {
         await txQuery(
           `INSERT INTO ks_ticket_batches
              (id, user_id, device_id_hash, package_id, required_ads, completed_ads, reward_minutes, status)
-           VALUES ($1, $2, $3, 'PACK_1', 1, 1, 1, 'COMPLETED')`,
-          [batchId, ownerUserId, deviceHash]
+           VALUES ($1, $2, $3, 'PACK_1', 1, 1, $4, 'COMPLETED')`,
+          [batchId, ownerUserId, deviceHash, FREE_TICKET_REWARD_MINUTES]
         );
 
         stage = "tx_insert_completion";
@@ -2319,8 +2321,8 @@ export function createApp(deps: AppDependencies = {}): Express {
         await txQuery(
           `INSERT INTO ks_access_tickets
              (id, ticket_code_hash, ticket_code_masked, user_id, device_id_hash, package_id, reward_minutes, status, expires_at)
-           VALUES ($1, $2, $3, $4, $5, 'PACK_1', 1, 'AVAILABLE', $6)`,
-          [ticketId, sha256Hex(rawCode), masked, ownerUserId, deviceHash, expiresAt]
+           VALUES ($1, $2, $3, $4, $5, 'PACK_1', $6, 'AVAILABLE', $7)`,
+          [ticketId, sha256Hex(rawCode), masked, ownerUserId, deviceHash, FREE_TICKET_REWARD_MINUTES, expiresAt]
         );
 
         stage = "tx_summary";
@@ -2356,7 +2358,7 @@ export function createApp(deps: AppDependencies = {}): Express {
           ticketCode: rawCode,
           ticketCodeMasked: masked,
           packageId: "PACK_1",
-          rewardMinutes: 1,
+          rewardMinutes: FREE_TICKET_REWARD_MINUTES,
           status: "AVAILABLE",
           issuedAtEpochMs: nowMs,
           expiresAtEpochMs: expiresAt.getTime(),
@@ -2392,7 +2394,7 @@ export function createApp(deps: AppDependencies = {}): Express {
     }
   });
 
-  // Atomically redeem available saved tickets (1 ticket = 1 minute; never negative, never double-redeemed)
+  // Atomically redeem available saved tickets (1 ticket = 5 minutes; never negative, never double-redeemed)
   app.post("/v1/free-access/tickets/redeem-available", async (req, res) => {
     let stage = "payload";
     try {

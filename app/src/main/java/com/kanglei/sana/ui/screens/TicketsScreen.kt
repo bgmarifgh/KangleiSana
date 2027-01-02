@@ -159,7 +159,7 @@ fun TicketsScreen(
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = "Use Watch Ads to Earn Tickets on the Access screen (FREE tab). Each completed rewarded ad earns 1 ticket worth 1 minute.",
+                        text = "Use Watch Ads to Earn Tickets on the Access screen (FREE tab). Each completed rewarded ad earns 1 ticket worth 5 minutes.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = CrimsonDeep
                     )

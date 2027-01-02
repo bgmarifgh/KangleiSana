@@ -265,7 +265,7 @@ class MandatoryReauthAndRestoreTest {
             val summary = com.kanglei.sana.data.remote.TicketSummaryDto(
                 total = earnAvailableCount,
                 available = earnAvailableCount,
-                availableMinutes = earnAvailableCount
+                availableMinutes = earnAvailableCount * 5
             )
             return com.kanglei.sana.data.remote.EarnTicketResponse(
                 availableTickets = earnAvailableCount,
@@ -274,7 +274,7 @@ class MandatoryReauthAndRestoreTest {
                     ticketCode = "KS-TEST-000$earnAvailableCount",
                     ticketCodeMasked = "KS-****-000$earnAvailableCount",
                     packageId = "PACK_1",
-                    rewardMinutes = 1,
+                    rewardMinutes = 5,
                     status = "AVAILABLE",
                     issuedAtEpochMs = System.currentTimeMillis(),
                     expiresAtEpochMs = System.currentTimeMillis() + 86_400_000L
@@ -310,11 +310,11 @@ class MandatoryReauthAndRestoreTest {
                 redeemedTicketId = "tix-$redeemCallCount",
                 redeemedTicketIds = listOf("tix-$redeemCallCount"),
                 redeemedCount = 1,
-                rewardMinutes = 1,
+                rewardMinutes = 5,
                 summary = com.kanglei.sana.data.remote.TicketSummaryDto(
                     total = remainingTickets,
                     available = remainingTickets,
-                    availableMinutes = remainingTickets
+                    availableMinutes = remainingTickets * 5
                 ),
                 issuedSecretKey = if (firstTime) "KSK-ABCD-EFGH-IJKL-MNOP-QRST" else null,
                 secretKeyIssuedNow = firstTime,
@@ -751,7 +751,7 @@ class MandatoryReauthAndRestoreTest {
         awaitUntil { !vm.uiState.value.freeAccessLoading && vm.uiState.value.ticketSummary.available == 1 }
         assertNull(vm.uiState.value.freeAccessError)
         assertEquals(200, adsManager.diagnostics.value.lastTicketHttpStatus)
-        assertEquals("1 ticket earned (1 minute). Saved Tickets: 1", vm.uiState.value.freeAccessStatus)
+        assertEquals("1 ticket earned (5 minutes). Saved Tickets: 1", vm.uiState.value.freeAccessStatus)
     }
 
     @Test
@@ -785,7 +785,7 @@ class MandatoryReauthAndRestoreTest {
 
         // Second redemption -> existing key preserved, not re-issued
         vm.redeemAvailableTickets()
-        awaitUntil { fakeApi.redeemCallCount == 2 }
+        awaitUntil { fakeApi.redeemCallCount == 2 && !vm.uiState.value.freeAccessLoading }
         assertNull(vm.uiState.value.newlyIssuedSecretKey)
 
         // Sign out / restart -> login with FREE Secret Key restores exact remaining countdown

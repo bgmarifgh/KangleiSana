@@ -548,8 +548,13 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       return { rows: sessions.filter((s) => s.user_id === params[0]) as never[] };
     }
     if (q.startsWith("INSERT INTO ks_ticket_batches")) {
-      if (q.includes("'PACK_1', 1, 1, 1, 'COMPLETED'")) {
-        const [id, user_id, device_id_hash] = params as [string, string | null, string];
+      if (q.includes("'PACK_1', 1, 1,") && q.includes("'COMPLETED'")) {
+        const [id, user_id, device_id_hash, reward_minutes] = params as [
+          string,
+          string | null,
+          string,
+          number | undefined
+        ];
         ticketBatches.push({
           id,
           user_id,
@@ -557,7 +562,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
           package_id: "PACK_1",
           required_ads: 1,
           completed_ads: 1,
-          reward_minutes: 1,
+          reward_minutes: Number(reward_minutes ?? 5),
           status: "COMPLETED",
         });
         return { rows: [] };
@@ -613,9 +618,9 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       return { rows: [] };
     }
     if (q.startsWith("INSERT INTO ks_access_tickets")) {
-      if (q.includes("'PACK_1', 1, 'AVAILABLE'")) {
-        const [id, ticket_code_hash, ticket_code_masked, user_id, device_id_hash, expires_at] =
-          params as [string, string, string, string | null, string, Date];
+      if (q.includes("'PACK_1',") && q.includes("'AVAILABLE'")) {
+        const [id, ticket_code_hash, ticket_code_masked, user_id, device_id_hash, reward_minutes, expires_at] =
+          params as [string, string, string, string | null, string, number, Date];
         accessTickets.push({
           id,
           ticket_code_hash,
@@ -623,7 +628,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
           user_id,
           device_id_hash,
           package_id: "PACK_1",
-          reward_minutes: 1,
+          reward_minutes: Number(reward_minutes),
           status: "AVAILABLE",
           issued_at: new Date(),
           redeemed_at: null,
@@ -1443,7 +1448,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     });
     assert.equal(adRes.status, 200);
     const adJson = (await adRes.json()) as { issuedTicket: { ticketCode: string; rewardMinutes: number } };
-    assert.equal(adJson.issuedTicket.rewardMinutes, 1);
+    assert.equal(adJson.issuedTicket.rewardMinutes, 5);
 
     const beforeRedeemReg = await api("/v1/auth/register", {
       method: "POST",
@@ -1502,7 +1507,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     assert.equal(regJson.isTemporaryTicketSession, true);
     // Remaining temporary access time preserved verbatim (not extended)
     assert.equal(regJson.sessionExpiresAtEpochMs, redeemed.expiresAtEpochMs);
-    assert.ok(regJson.remainingAccessMs > 0 && regJson.remainingAccessMs <= 60_000);
+    assert.ok(regJson.remainingAccessMs > 0 && regJson.remainingAccessMs <= 5 * 60_000);
 
     // Password is stored as a salted scrypt hash (never plaintext)
     const createdUser = users.find((u) => u.username === "newmember");
@@ -1682,7 +1687,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     assert.equal(createRes.status, 201);
     const created = (await createRes.json()) as { batchId: string; requiredAds: number; rewardMinutes: number };
     assert.equal(created.requiredAds, 5);
-    assert.equal(created.rewardMinutes, 5);
+    assert.equal(created.rewardMinutes, 25);
 
     // Duplicate ad completion token must be rejected
     const first = await api(`/v1/free-access/batches/${created.batchId}/complete-ad`, {
@@ -1700,7 +1705,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     });
     assert.equal(dup.status, 409);
 
-    // Complete remaining 4 ads to earn the one-time 5-minute ticket
+    // Complete remaining 4 ads to earn the one-time 25-minute ticket
     let issuedCode = "";
     for (let i = 2; i <= 5; i++) {
       const r = await api(`/v1/free-access/batches/${created.batchId}/complete-ad`, {
@@ -1711,7 +1716,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       const j = (await r.json()) as { issuedTicket: { ticketCode: string; rewardMinutes: number } | null };
       if (i === 5) {
         assert.ok(j.issuedTicket);
-        assert.equal(j.issuedTicket.rewardMinutes, 5);
+        assert.equal(j.issuedTicket.rewardMinutes, 25);
         issuedCode = j.issuedTicket.ticketCode;
       }
     }
@@ -1722,9 +1727,9 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     const beforeJson = (await beforeTickets.json()) as {
       summary: { total: number; available: number; availableMinutes: number; redeemed: number; expired: number };
     };
-    assert.deepEqual(beforeJson.summary, { total: 1, available: 1, availableMinutes: 5, redeemed: 0, expired: 0 });
+    assert.deepEqual(beforeJson.summary, { total: 1, available: 1, availableMinutes: 25, redeemed: 0, expired: 0 });
 
-    // Redeem once -> succeeds and issues ~5 minute session
+    // Redeem once -> succeeds and issues ~25 minute session
     const redeem1 = await api("/v1/free-access/tickets/redeem", {
       method: "POST",
       body: JSON.stringify({ ticketCode: issuedCode, deviceId }),
@@ -1738,9 +1743,9 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       rewardMinutes: number;
     };
     assert.equal(sessionJson.isTemporaryTicketSession, true);
-    assert.equal(sessionJson.rewardMinutes, 5);
+    assert.equal(sessionJson.rewardMinutes, 25);
     const ttlMs = sessionJson.expiresAtEpochMs - sessionJson.serverTimeEpochMs;
-    assert.ok(ttlMs >= 4 * 60_000 && ttlMs <= 6 * 60_000);
+    assert.ok(ttlMs >= 24 * 60_000 && ttlMs <= 26 * 60_000);
 
     // Second redemption attempt MUST fail with 409
     const redeem2 = await api("/v1/free-access/tickets/redeem", {
@@ -1764,7 +1769,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     resetState(true);
     const deviceId = "device-dynamic-tickets-777";
 
-    // Earn 3 tickets (1 completed ad = 1 ticket = 1 minute)
+    // Earn 3 tickets (1 completed ad = 1 ticket = 5 minutes)
     for (let i = 1; i <= 3; i++) {
       const earnRes = await api("/v1/free-access/tickets/earn", {
         method: "POST",
@@ -1782,9 +1787,9 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
         summary: { available: number; availableMinutes: number };
       };
       assert.equal(earned.availableTickets, i);
-      assert.equal(earned.issuedTicket.rewardMinutes, 1);
+      assert.equal(earned.issuedTicket.rewardMinutes, 5);
       assert.equal(earned.summary.available, i);
-      assert.equal(earned.summary.availableMinutes, i);
+      assert.equal(earned.summary.availableMinutes, i * 5);
     }
 
     // Duplicate callback rejected with 409 DUPLICATE_REWARD_CALLBACK
@@ -1821,9 +1826,9 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     const balanceJson = (await balanceRes.json()) as {
       summary: { total: number; available: number; availableMinutes: number; redeemed: number; expired: number };
     };
-    assert.deepEqual(balanceJson.summary, { total: 4, available: 3, availableMinutes: 3, redeemed: 0, expired: 1 });
+    assert.deepEqual(balanceJson.summary, { total: 4, available: 3, availableMinutes: 15, redeemed: 0, expired: 1 });
 
-    // Redeem all available tickets atomically -> 3 tickets = 3 minutes
+    // Redeem all available tickets atomically -> 3 tickets = 15 minutes
     const redeemRes = await api("/v1/free-access/tickets/redeem-available", {
       method: "POST",
       body: JSON.stringify({ deviceId }),
@@ -1838,12 +1843,12 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
       summary: { available: number; availableMinutes: number; redeemed: number; expired: number };
     };
     assert.equal(redeemed.redeemedCount, 3);
-    assert.equal(redeemed.rewardMinutes, 3);
+    assert.equal(redeemed.rewardMinutes, 15);
     assert.equal(redeemed.summary.available, 0);
     assert.equal(redeemed.summary.availableMinutes, 0);
     assert.equal(redeemed.summary.redeemed, 3);
     const ttlMs = redeemed.expiresAtEpochMs - redeemed.serverTimeEpochMs;
-    assert.ok(ttlMs >= 2 * 60_000 && ttlMs <= 4 * 60_000);
+    assert.ok(ttlMs >= 14 * 60_000 && ttlMs <= 16 * 60_000);
 
     // Second redeem fails cleanly (never negative!)
     const redeemAgain = await api("/v1/free-access/tickets/redeem-available", {
@@ -2624,7 +2629,7 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     assert.equal(earnOk.summary.available, 2);
     assert.ok(earnOk.issuedTicket.id.length > 0);
     assert.match(earnOk.issuedTicket.ticketCode, /^KS-/);
-    assert.equal(earnOk.issuedTicket.rewardMinutes, 1);
+    assert.equal(earnOk.issuedTicket.rewardMinutes, 5);
     assert.equal(earnOk.issuedTicket.status, "AVAILABLE");
     assert.equal(earnOk.verifiedVia, "CALLBACK_PROOF");
 
@@ -2934,6 +2939,18 @@ describe("BGMCloud backend security, API, and read-only storage", () => {
     assert.match(parsedR2.searchParams.get("X-Amz-Credential") ?? "", /\/auto\/s3\/aws4_request$/);
     assert.equal(parsedR2.pathname, "/telegram-archive/archive/clip.mp4");
     assert.equal(r2Url.includes("x-amz-checksum-mode"), false);
+
+    // 4b. Virtual-hosted bgmCloud-05 endpoint must NOT double the bucket subdomain when presigning
+    const vh05Url = await multiProviderStorage.createReadOnlySignedGetUrl(
+      "bgmCloud-05",
+      "telegram-archive",
+      "archive/clip05.mp4",
+      300
+    );
+    const parsedVh05 = new URL(vh05Url);
+    assert.equal(parsedVh05.hostname, "telegram-archive.s3.eu-central-1.amazonaws.com");
+    assert.equal(parsedVh05.pathname, "/archive/clip05.mp4");
+    assert.match(parsedVh05.searchParams.get("X-Amz-Credential") ?? "", /\/eu-central-1\/s3\/aws4_request$/);
 
     // 5. Real SigV4 region recovery via createS3StorageService + HTTPS-like local S3 mock verifying Credential scope
     // Validate via Node SDK mock handler intercepting actual signed Authorization header scope for bgmCloud-05

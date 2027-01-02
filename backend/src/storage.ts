@@ -165,7 +165,7 @@ export function validateObjectKey(key: string): string {
 }
 
 function sanitizeEnvSecret(raw: string | undefined): string {
-  let current = (raw ?? "").replace(/[\r\n]+/g, "").trim();
+  let current = (raw ?? "").replace(/[\uFEFF\u200B-\u200D\r\n]+/g, "").trim();
   while (
     current.length >= 2 &&
     ((current.startsWith('"') && current.endsWith('"')) ||
@@ -217,9 +217,20 @@ export function validateStorageEndpoint(rawEndpoint: string, bucketHint?: string
   const normalizedPath = parsed.pathname.replace(/\/+$/, "");
   if (bucketHint) {
     const cleanBucket = bucketHint.trim().replace(/^\/+|\/+$/g, "");
-    if (cleanBucket && normalizedPath.toLowerCase() === `/${cleanBucket.toLowerCase()}`) {
-      parsed.pathname = "/";
+    const lowerBucket = cleanBucket.toLowerCase();
+    // Strip accidental redundant trailing /<bucket> suffix (e.g. https://host/telegram-archive or https://host/s3/telegram-archive)
+    if (cleanBucket && (normalizedPath.toLowerCase() === `/${lowerBucket}` || normalizedPath.toLowerCase().endsWith(`/${lowerBucket}`))) {
+      const stripped = normalizedPath.slice(0, normalizedPath.length - lowerBucket.length - 1);
+      parsed.pathname = stripped || "/";
       return parsed.toString().replace(/\/+$/, "");
+    }
+    // Strip accidental leading <bucket>. subdomain (e.g. https://telegram-archive.s3.eu-central-1.amazonaws.com)
+    // so AWS SDK v3 never double-prepends the bucket into <bucket>.<bucket>.s3...
+    if (cleanBucket && host.startsWith(`${lowerBucket}.`)) {
+      const remainingHost = parsed.hostname.slice(cleanBucket.length + 1);
+      if (remainingHost.includes(".")) {
+        parsed.hostname = remainingHost;
+      }
     }
   }
   parsed.pathname = normalizedPath || "/";
@@ -317,12 +328,22 @@ function resolveProjectRegion(
     } catch {
       host = endpoint.toLowerCase();
     }
-    // Cloudflare R2 and Google Cloud Storage S3-interop require 'auto' unless overridden
-    if (host.endsWith(".r2.cloudflarestorage.com") || host === "storage.googleapis.com") {
+    // Cloudflare R2, Google Cloud Storage S3-interop, and Tigris require 'auto' unless overridden
+    if (
+      host.endsWith(".r2.cloudflarestorage.com") ||
+      host === "storage.googleapis.com" ||
+      host === "fly.storage.tigris.dev" ||
+      host.endsWith(".storage.tigris.dev")
+    ) {
       return { region: "auto", explicitRegion: false };
     }
-    // AWS S3 global / accelerate endpoints use us-east-1
-    if (host === "s3.amazonaws.com" || host === "s3-accelerate.amazonaws.com") {
+    // AWS S3 global / accelerate endpoints and Storj use us-east-1
+    if (
+      host === "s3.amazonaws.com" ||
+      host === "s3-accelerate.amazonaws.com" ||
+      host === "s3.wasabisys.com" ||
+      host === "gateway.storjshare.io"
+    ) {
       return { region: "us-east-1", explicitRegion: false };
     }
     // AWS regional / dualstack / FIPS / China / GovCloud endpoints
@@ -333,17 +354,19 @@ function resolveProjectRegion(
       return { region: awsMatch[1].toLowerCase(), explicitRegion: false };
     }
     // Backblaze B2 (s3.us-west-004.backblazeb2.com), Wasabi (s3.ap-northeast-1.wasabisys.com)
-    const b2OrWasabiMatch = host.match(/^s3\.(?:[a-z]+\.)?([a-z0-9-]+)\.(?:backblazeb2|wasabisys)\.com$/i);
+    const b2OrWasabiMatch = host.match(/(?:^|\.)s3\.(?:[a-z]+\.)?([a-z0-9-]+)\.(?:backblazeb2|wasabisys)\.com$/i);
     if (b2OrWasabiMatch?.[1]) {
       return { region: b2OrWasabiMatch[1].toLowerCase(), explicitRegion: false };
     }
-    // DigitalOcean Spaces, Vultr, Linode, Contabo, Scaleway, Aliyun OSS, Supabase Storage
+    // DigitalOcean Spaces, Vultr, Linode, Contabo, Scaleway, Aliyun OSS, Supabase Storage, IDrive e2, Oracle Cloud
     const providerMatch =
       host.match(/(?:^|\.)([a-z]{2,4}-[a-z0-9-]+)\.(?:digitaloceanspaces|linodeobjects|vultrobjects)\.com$/i) ??
       host.match(/^([a-z]{2,3}[0-9]?)\.contabostorage\.com$/i) ??
-      host.match(/^s3\.([a-z-]+)\.scw\.cloud$/i) ??
-      host.match(/^oss-([a-z0-9-]+)\.aliyuncs\.com$/i) ??
-      host.match(/^([a-z]{2}(?:-[a-z]+)+-\d+)\.storage\.supabase\.co$/i);
+      host.match(/(?:^|\.)s3\.([a-z-]+)\.scw\.cloud$/i) ??
+      host.match(/(?:^|\.)oss-([a-z0-9-]+)\.aliyuncs\.com$/i) ??
+      host.match(/(?:^|\.)([a-z]{2}(?:-[a-z]+)+-\d+)\.storage\.supabase\.co$/i) ??
+      host.match(/(?:^|\.)s3\.([a-z0-9-]+)\.idrivee2(?:-\d+)?\.com$/i) ??
+      host.match(/\.compat\.objectstorage\.([a-z0-9-]+)\.oraclecloud\.com$/i);
     if (providerMatch?.[1]) {
       return { region: providerMatch[1].toLowerCase(), explicitRegion: false };
     }
@@ -353,7 +376,7 @@ function resolveProjectRegion(
 
 function resolveForcePathStyle(
   prefix: string,
-  endpoint: string,
+  rawEndpoint: string,
   bucket: string,
   env: NodeJS.ProcessEnv
 ): { forcePathStyle: boolean; explicitForcePathStyle: boolean } {
@@ -362,7 +385,11 @@ function resolveForcePathStyle(
     return { forcePathStyle: explicit, explicitForcePathStyle: true };
   }
   try {
-    const host = new URL(endpoint).hostname.toLowerCase();
+    const host = new URL(sanitizeEnvSecret(rawEndpoint)).hostname.toLowerCase();
+    // Cloudflare R2 requires path-style on account endpoints
+    if (host.endsWith(".r2.cloudflarestorage.com")) {
+      return { forcePathStyle: true, explicitForcePathStyle: false };
+    }
     const bucketPrefix = `${bucket.trim().toLowerCase()}.`;
     if (bucketPrefix.length > 1 && host.startsWith(bucketPrefix)) {
       return { forcePathStyle: false, explicitForcePathStyle: false };
@@ -382,7 +409,7 @@ function loadConfig(id: StorageProjectId, prefix: string, env: NodeJS.ProcessEnv
   if (!endpointRaw || !accessKeyId || !secretAccessKey) return null;
   const endpoint = validateStorageEndpoint(endpointRaw, bucket);
   const { region, explicitRegion } = resolveProjectRegion(prefix, endpoint, env);
-  const { forcePathStyle, explicitForcePathStyle } = resolveForcePathStyle(prefix, endpoint, bucket, env);
+  const { forcePathStyle, explicitForcePathStyle } = resolveForcePathStyle(prefix, endpointRaw, bucket, env);
   return {
     id,
     envPrefix: prefix,
@@ -741,12 +768,26 @@ export function createS3StorageService(
     return { adjusted: true, skewMs };
   }
 
+  const recoveryCooldownUntil = new Map<StorageProjectId, number>();
+
   function isSignatureOrAddressingError(parsed: ParsedS3Error): boolean {
     const codeLower = (parsed.storageErrorCode ?? "").toLowerCase();
+    const status = parsed.httpStatus;
     return (
       codeLower === "signaturedoesnotmatch" ||
       codeLower === "authorizationheadermalformed" ||
-      codeLower === "invalidaccesskeyid" && Boolean(parsed.hintRegion) ||
+      codeLower === "authorizationqueryparameterserror" ||
+      codeLower === "signatureversionnotsupported" ||
+      codeLower === "invalidrequest" ||
+      codeLower === "invalidargument" ||
+      codeLower === "accessdenied" ||
+      codeLower === "forbidden" ||
+      codeLower === "permanentredirect" ||
+      codeLower === "nosuchbucket" ||
+      status === 403 ||
+      status === 400 ||
+      status === 301 ||
+      (codeLower === "invalidaccesskeyid" && Boolean(parsed.hintRegion)) ||
       Boolean(parsed.hintRegion)
     );
   }
@@ -759,6 +800,10 @@ export function createS3StorageService(
     initialError: ParsedS3Error
   ): Promise<ArchiveObjectHead | null> {
     if (clientFactory) return null;
+    const now = Date.now();
+    const cooldownUntil = recoveryCooldownUntil.get(project) ?? 0;
+    if (now < cooldownUntil) return null;
+
     const entry = getClient(project);
     const baseCfg = entry.cfg;
 
@@ -769,21 +814,24 @@ export function createS3StorageService(
         regionCandidates.push(clean);
       }
     };
-    if (!baseCfg.explicitRegion || initialError.hintRegion) {
-      addRegion(initialError.hintRegion);
-      addRegion(baseCfg.region);
-      addRegion("auto");
-      addRegion("us-east-1");
-      addRegion("ap-southeast-1");
-      addRegion("eu-central-1");
-      addRegion("us-west-2");
-    } else {
-      addRegion(baseCfg.region);
-    }
+    // Always test hintRegion first, then base region, then common S3/compatible provider regions
+    // even if an explicit region env var was misconfigured — only after the primary probe failed.
+    addRegion(initialError.hintRegion);
+    addRegion(baseCfg.region);
+    addRegion("auto");
+    addRegion("us-east-1");
+    addRegion("ap-southeast-1");
+    addRegion("ap-south-1");
+    addRegion("eu-central-1");
+    addRegion("us-west-2");
+    addRegion("us-west-1");
+    addRegion("eu-west-1");
+    addRegion("ap-northeast-1");
+    addRegion("us-east-2");
+    addRegion("us-west-004");
+    addRegion("eu-central-003");
 
-    const pathStyleCandidates: boolean[] = baseCfg.explicitForcePathStyle
-      ? [baseCfg.forcePathStyle]
-      : [baseCfg.forcePathStyle, !baseCfg.forcePathStyle];
+    const pathStyleCandidates: boolean[] = [baseCfg.forcePathStyle, !baseCfg.forcePathStyle];
 
     for (const forcePathStyleCandidate of pathStyleCandidates) {
       for (const regionCandidate of regionCandidates) {
@@ -865,6 +913,7 @@ export function createS3StorageService(
         }
       }
     }
+    recoveryCooldownUntil.set(project, Date.now() + 60_000);
     return null;
   }
 
@@ -1153,6 +1202,7 @@ export function createS3StorageService(
           dbBucket !== entry.bucket &&
           (err.errorCode === "STORAGE_BUCKET_NOT_FOUND" ||
             err.errorCode === "STORAGE_ACCESS_DENIED" ||
+            err.errorCode === "STORAGE_SIGNATURE_MISMATCH" ||
             err.errorCode === "ARCHIVE_OBJECT_NOT_FOUND")
         ) {
           return await probeSingleBucket(project, entry.bucket, safeKey, true);

@@ -123,6 +123,9 @@ fun HomeScreen(
     onOpenMediaItem: ((CachedVideoEntity) -> Unit)? = null,
     isImageItem: (CachedVideoEntity) -> Boolean = { false },
     thumbnailLoader: MediaThumbnailLoader? = null,
+    thumbnailVersion: Int = 0,
+    thumbnailPrefetchDone: Int = 0,
+    thumbnailPrefetchTotal: Int = 0,
     resolveStreamTicket: (suspend (String, Boolean) -> StreamUrlTicket?)? = null,
     savedTicketsCount: Int = 0,
     isTemporarySession: Boolean = false,
@@ -402,12 +405,20 @@ fun HomeScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
+            val countLabel = buildString {
+                append(if (hasMore || loadingMore) "${catalog.size} LOADED…" else "${catalog.size} ITEMS")
+                if (thumbnailPrefetchTotal > 0 && thumbnailPrefetchDone < thumbnailPrefetchTotal) {
+                    append(" · THUMBS $thumbnailPrefetchDone/$thumbnailPrefetchTotal")
+                }
+            }
             Text(
-                text = if (hasMore) "${catalog.size} LOADED · MORE" else "${catalog.size} ITEMS",
+                text = countLabel,
                 fontFamily = MonoFontFamily,
                 fontSize = 10.sp,
                 letterSpacing = 1.sp,
-                color = CrimsonDeep
+                color = CrimsonDeep,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -589,6 +600,7 @@ fun HomeScreen(
                             offlineSaveEnabled = controls.offlineSaveEnabled,
                             streamingEnabled = controls.streamingEnabled,
                             thumbnailLoader = thumbnailLoader,
+                            thumbnailVersion = thumbnailVersion,
                             resolveStreamTicket = resolveStreamTicket,
                             lowDataMode = lowDataMode,
                             onPlay = {
@@ -618,6 +630,10 @@ fun HomeScreen(
                             savingProgress = progress,
                             offlineSaveEnabled = controls.offlineSaveEnabled,
                             streamingEnabled = controls.streamingEnabled,
+                            thumbnailLoader = thumbnailLoader,
+                            thumbnailVersion = thumbnailVersion,
+                            resolveStreamTicket = resolveStreamTicket,
+                            lowDataMode = lowDataMode,
                             onPlay = {
                                 if (onOpenMediaItem != null) onOpenMediaItem(video) else onOpenFeedAt(index)
                             },
@@ -714,6 +730,7 @@ private fun VideoPreviewGridCard(
     offlineSaveEnabled: Boolean,
     streamingEnabled: Boolean,
     thumbnailLoader: MediaThumbnailLoader?,
+    thumbnailVersion: Int = 0,
     resolveStreamTicket: (suspend (String, Boolean) -> StreamUrlTicket?)?,
     lowDataMode: Boolean = false,
     onPlay: () -> Unit,
@@ -726,25 +743,38 @@ private fun VideoPreviewGridCard(
     var imageUrl by remember(video.id) { mutableStateOf<String?>(null) }
     var videoThumbBitmap by remember(video.id) { mutableStateOf<Bitmap?>(null) }
 
-    LaunchedEffect(video.id, isImage, playable, thumbnailLoader, lowDataMode) {
+    LaunchedEffect(video.id, isImage, playable, thumbnailLoader, thumbnailVersion, lowDataMode) {
         if (!playable || thumbnailLoader == null || resolveStreamTicket == null) return@LaunchedEffect
         if (isImage) {
-            val ticket = resolveStreamTicket(video.id, false)
-            if (ticket != null && ticket.signedUrl.isNotBlank()) {
-                imageUrl = ticket.signedUrl
+            if (imageUrl.isNullOrBlank()) {
+                val ticket = resolveStreamTicket(video.id, false)
+                if (ticket != null && ticket.signedUrl.isNotBlank()) {
+                    imageUrl = ticket.signedUrl
+                }
             }
         } else {
+            if (videoThumbBitmap != null) return@LaunchedEffect
             val cachedFile = thumbnailLoader.getCachedVideoFrameFile(video.id)
             if (cachedFile != null) {
                 videoThumbBitmap = thumbnailLoader.decodeLocalThumbBitmap(cachedFile)
                 return@LaunchedEffect
             }
             val ticket = resolveStreamTicket(video.id, false) ?: return@LaunchedEffect
-            val extracted = thumbnailLoader.loadOrExtractVideoFrame(
+            var extracted = thumbnailLoader.loadOrExtractVideoFrame(
                 videoId = video.id,
                 signedUrl = ticket.signedUrl,
                 lowDataMode = lowDataMode
             )
+            if (extracted == null) {
+                val fresh = resolveStreamTicket(video.id, true)
+                if (fresh != null && fresh.signedUrl.isNotBlank() && fresh.signedUrl != ticket.signedUrl) {
+                    extracted = thumbnailLoader.loadOrExtractVideoFrame(
+                        videoId = video.id,
+                        signedUrl = fresh.signedUrl,
+                        lowDataMode = lowDataMode
+                    )
+                }
+            }
             if (extracted != null) {
                 videoThumbBitmap = thumbnailLoader.decodeLocalThumbBitmap(extracted)
             }
@@ -970,15 +1000,52 @@ private fun VideoCatalogueRow(
     savingProgress: Float?,
     offlineSaveEnabled: Boolean,
     streamingEnabled: Boolean,
+    thumbnailLoader: MediaThumbnailLoader? = null,
+    thumbnailVersion: Int = 0,
+    resolveStreamTicket: (suspend (String, Boolean) -> StreamUrlTicket?)? = null,
+    lowDataMode: Boolean = false,
     onPlay: () -> Unit,
     onSave: () -> Unit
 ) {
+    val playable = video.available && streamingEnabled
+    val context = LocalContext.current
+    var imageUrl by remember(video.id) { mutableStateOf<String?>(null) }
+    var videoThumbBitmap by remember(video.id) { mutableStateOf<Bitmap?>(null) }
+
+    LaunchedEffect(video.id, isImage, playable, thumbnailLoader, thumbnailVersion, lowDataMode) {
+        if (!playable || thumbnailLoader == null || resolveStreamTicket == null) return@LaunchedEffect
+        if (isImage) {
+            if (imageUrl.isNullOrBlank()) {
+                val ticket = resolveStreamTicket(video.id, false)
+                if (ticket != null && ticket.signedUrl.isNotBlank()) {
+                    imageUrl = ticket.signedUrl
+                }
+            }
+        } else {
+            if (videoThumbBitmap != null) return@LaunchedEffect
+            val cachedFile = thumbnailLoader.getCachedVideoFrameFile(video.id)
+            if (cachedFile != null) {
+                videoThumbBitmap = thumbnailLoader.decodeLocalThumbBitmap(cachedFile)
+                return@LaunchedEffect
+            }
+            val ticket = resolveStreamTicket(video.id, false) ?: return@LaunchedEffect
+            val extracted = thumbnailLoader.loadOrExtractVideoFrame(
+                videoId = video.id,
+                signedUrl = ticket.signedUrl,
+                lowDataMode = true
+            )
+            if (extracted != null) {
+                videoThumbBitmap = thumbnailLoader.decodeLocalThumbBitmap(extracted)
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(PureBlack)
             .border(1.dp, CrimsonDeep)
-            .clickable(enabled = video.available && streamingEnabled, onClick = onPlay)
+            .clickable(enabled = playable, onClick = onPlay)
             .padding(12.dp)
             .testTag("video_card_${video.id}")
     ) {
@@ -987,6 +1054,45 @@ private fun VideoCatalogueRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
+            Box(
+                modifier = Modifier
+                    .size(width = 72.dp, height = 46.dp)
+                    .background(PureBlack)
+                    .border(1.dp, CrimsonDeep),
+                contentAlignment = Alignment.Center
+            ) {
+                if (isImage && !imageUrl.isNullOrBlank() && thumbnailLoader != null) {
+                    val imgRequest = remember(imageUrl) {
+                        ImageRequest.Builder(context)
+                            .data(imageUrl)
+                            .size(180)
+                            .crossfade(false)
+                            .build()
+                    }
+                    SubcomposeAsyncImage(
+                        model = imgRequest,
+                        imageLoader = thumbnailLoader.imageLoader,
+                        contentDescription = stringResource(R.string.cd_image_preview),
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else if (!isImage && videoThumbBitmap != null) {
+                    Image(
+                        bitmap = videoThumbBitmap!!.asImageBitmap(),
+                        contentDescription = stringResource(R.string.cd_video_thumbnail),
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (isImage) Icons.Default.ImageIcon else Icons.Default.PlayArrow,
+                        contentDescription = if (isImage) stringResource(R.string.cd_image_preview) else stringResource(R.string.action_play),
+                        tint = CrimsonDeep,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = video.title,

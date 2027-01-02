@@ -9,9 +9,13 @@ import android.util.LruCache
 import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import coil.request.ImageRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -25,9 +29,9 @@ import java.util.concurrent.ConcurrentHashMap
  * Pure retry policy preventing thumbnail extraction storms on weak networks or broken objects.
  */
 object ThumbnailRetryPolicy {
-    const val MAX_FAILURES = 2
-    const val BASE_COOLDOWN_MS = 60_000L
-    const val MAX_COOLDOWN_MS = 10 * 60_000L
+    const val MAX_FAILURES = 3
+    const val BASE_COOLDOWN_MS = 15_000L
+    const val MAX_COOLDOWN_MS = 2 * 60_000L
 
     fun shouldSkip(failureCount: Int, lastFailureMs: Long, nowMs: Long): Boolean {
         if (failureCount <= 0) return false
@@ -58,8 +62,10 @@ class MediaThumbnailLoader(
         if (!exists()) mkdirs()
     }
     private val imageCacheDir: File = File(context.cacheDir, IMAGE_CACHE_DIR)
-    private val extractionSemaphore = Semaphore(permits = 2)
+    private val extractionSemaphore = Semaphore(permits = 4)
     private val failureState = ConcurrentHashMap<String, Pair<Int, Long>>()
+    private val _thumbnailVersion = MutableStateFlow(0)
+    val thumbnailVersion: StateFlow<Int> = _thumbnailVersion.asStateFlow()
 
     private val memoryBitmaps = object : LruCache<String, Bitmap>(MAX_MEMORY_BITMAP_CACHE_BYTES) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount.coerceAtLeast(1)
@@ -134,10 +140,12 @@ class MediaThumbnailLoader(
             val retriever = MediaMetadataRetriever()
             try {
                 currentCoroutineContext().ensureActive()
-                retriever.setDataSource(signedUrl, emptyMap())
+                retriever.setDataSource(signedUrl, mapOf("User-Agent" to "KangleiSana/1.0"))
                 currentCoroutineContext().ensureActive()
                 val raw = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                     ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime(500_000L, MediaMetadataRetriever.OPTION_PREVIOUS_SYNC)
+                    ?: retriever.getFrameAtTime(-1L)
                     ?: run {
                         recordFailure(videoId)
                         return@withPermit null
@@ -154,6 +162,7 @@ class MediaThumbnailLoader(
                     tmp.renameTo(cached)
                     failureState.remove(videoId)
                     evictVideoThumbsIfNeeded()
+                    _thumbnailVersion.value = _thumbnailVersion.value + 1
                     return@withPermit cached
                 }
                 tmp.delete()
@@ -184,6 +193,7 @@ class MediaThumbnailLoader(
         bmp
     }
 
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
     fun getCacheUsageBytes(): Long {
         val videoThumbBytes = directorySizeBytes(thumbDir)
         val coilDiskBytes = runCatching { imageLoader.diskCache?.size ?: directorySizeBytes(imageCacheDir) }
@@ -191,6 +201,7 @@ class MediaThumbnailLoader(
         return videoThumbBytes + coilDiskBytes
     }
 
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
     suspend fun clearCache() = withContext(Dispatchers.IO) {
         runCatching { memoryBitmaps.evictAll() }
         runCatching { imageLoader.memoryCache?.clear() }
@@ -233,16 +244,27 @@ class MediaThumbnailLoader(
         return Bitmap.createScaledBitmap(bitmap, maxWidth, height, true)
     }
 
+    suspend fun prefetchImageThumbnail(url: String, lowDataMode: Boolean = true) = withContext(Dispatchers.IO) {
+        if (url.isBlank() || url.startsWith("ksvault://")) return@withContext
+        val sizePx = if (lowDataMode) LOW_DATA_WIDTH_PX else STANDARD_WIDTH_PX
+        val req = ImageRequest.Builder(context)
+            .data(url)
+            .size(sizePx)
+            .crossfade(false)
+            .build()
+        runCatching { imageLoader.execute(req) }
+    }
+
     companion object {
         private const val TAG = "KangleiSanaThumb"
         private const val VIDEO_THUMBS_DIR = "kangleisana_video_thumbs"
         private const val IMAGE_CACHE_DIR = "kangleisana_image_cache"
         private const val MAX_MEMORY_BITMAP_CACHE_BYTES = 12 * 1024 * 1024
-        private const val MAX_VIDEO_THUMB_DISK_CACHE_BYTES = 24L * 1024L * 1024L
+        private const val MAX_VIDEO_THUMB_DISK_CACHE_BYTES = 64L * 1024L * 1024L
         private const val MAX_IMAGE_DISK_CACHE_BYTES = 48L * 1024L * 1024L
-        const val STANDARD_WIDTH_PX = 320
-        const val LOW_DATA_WIDTH_PX = 220
-        private const val STANDARD_JPEG_QUALITY = 78
-        private const val LOW_DATA_JPEG_QUALITY = 65
+        const val STANDARD_WIDTH_PX = 280
+        const val LOW_DATA_WIDTH_PX = 180
+        private const val STANDARD_JPEG_QUALITY = 72
+        private const val LOW_DATA_JPEG_QUALITY = 58
     }
 }
